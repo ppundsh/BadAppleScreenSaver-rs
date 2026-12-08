@@ -16,6 +16,24 @@ use windows::Win32::System::Com::{
 static EMBEDDED_MP4_4_3: &[u8] = include_bytes!("../assets/bad_apple_4_3.mp4");
 static EMBEDDED_MP4_16_9: &[u8] = include_bytes!("../assets/bad_apple_16_9.mp4");
 
+/// Largest accepted video edge (8K). Bigger custom files are rejected up front.
+pub const MAX_VIDEO_DIM: usize = 8192;
+
+/// Interprets MF's default stride (signed INT32 stored in a UINT32 attribute).
+pub fn sanitize_stride(raw: Option<u32>, width: usize) -> usize {
+    match raw {
+        Some(v) => {
+            let abs = (v as i32).unsigned_abs() as usize;
+            if abs >= width && abs <= width.saturating_mul(4) {
+                abs
+            } else {
+                width
+            }
+        }
+        None => width,
+    }
+}
+
 struct DecodedFrame {
     pts_secs: f64,
     y_plane: Vec<u8>,
@@ -166,11 +184,14 @@ impl VideoDecoder {
                 .map_err(|e| format!("GetUINT64 frame size: {e}"))?;
             let width = (frame_size >> 32) as usize;
             let height = (frame_size & 0xFFFF_FFFF) as usize;
-            let stride = out_type
-                .GetUINT32(&MF_MT_DEFAULT_STRIDE)
-                .map(|s| s as usize)
-                .unwrap_or(width)
-                .max(width);
+            // Custom videos are untrusted input: bound dimensions so later `w*h` buffers and
+            // `src_w - 1` style arithmetic can never overflow / underflow.
+            if !(16..=MAX_VIDEO_DIM).contains(&width) || !(16..=MAX_VIDEO_DIM).contains(&height) {
+                return Err(format!("Unsupported video size {width}x{height}"));
+            }
+            // MF_MT_DEFAULT_STRIDE is a *signed* INT32 (negative = bottom-up). Reading it as u32
+            // turned -w into ~4 GiB. Use |stride|, and fall back to width if it is implausible.
+            let stride = sanitize_stride(out_type.GetUINT32(&MF_MT_DEFAULT_STRIDE).ok(), width);
 
             let mut dec = Self {
                 width,
@@ -229,7 +250,7 @@ impl VideoDecoder {
                         let mut max_len = 0u32;
                         let mut cur_len = 0u32;
                         if buf.Lock(&mut ptr, Some(&mut max_len), Some(&mut cur_len)).is_ok() {
-                            let needed = self.stride * self.height;
+                            let needed = self.stride.saturating_mul(self.height);
                             let mut y_plane = vec![0u8; self.width * self.height];
                             if !ptr.is_null() && (cur_len as usize) >= needed {
                                 for row in 0..self.height {
@@ -325,6 +346,15 @@ impl VideoDecoder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stride_sanitizing() {
+        assert_eq!(sanitize_stride(None, 1920), 1920);
+        assert_eq!(sanitize_stride(Some(2048), 1920), 2048);
+        assert_eq!(sanitize_stride(Some((-1920i32) as u32), 1920), 1920);
+        assert_eq!(sanitize_stride(Some(0), 1920), 1920);
+        assert_eq!(sanitize_stride(Some(u32::MAX), 1920), 1920);
+    }
 
     #[test]
     fn opens_and_decodes_mp4() {

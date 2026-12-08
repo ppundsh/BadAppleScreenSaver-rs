@@ -1,0 +1,12 @@
+# Bad Apple!! rs - minisign public key(s) trusted by the in-app updater.
+#
+# Paste the FULL content of your public key file below this comment block, e.g. the single
+# base64 line from `badapple.key.pub` produced by:
+#     npx @tauri-apps/cli@2 signer generate -w "$HOME\.tauri\badapple.key"
+# (the 2-line minisign.pub format and a bare "RW..." key line are accepted too).
+#
+# Multiple keys (one per line) are allowed for key rotation. Lines starting with '#' are ignored.
+# While no key is present, the app can still CHECK for updates but will refuse to INSTALL them,
+# and the release workflow fails (BA_REQUIRE_UPDATER_KEY=1).
+
+dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEMyQUI0NDUyNjIwRjhCMjgKUldRb2l3OWlVa1Nyd2xoREpsYStaYitPSk8zejVkbjZXa00xZmxwSGE3cm9uLzlIY3ZCdjl2QTIK

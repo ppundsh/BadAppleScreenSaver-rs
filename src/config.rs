@@ -53,6 +53,23 @@ pub struct Config {
     pub custom_audio_path: Option<String>,
     pub custom_video_path: Option<String>,
     pub language: Language,
+    /// Check GitHub for a newer release when the settings window opens (never during /s or /p).
+    pub auto_check_updates: bool,
+    /// Idle-watcher mode (tray icon, started at sign-in): the app detects idleness itself and
+    /// starts `/s --watcher` on the normal desktop, so the real desktop can be captured.
+    /// (A screensaver started by Windows 8+ runs on the isolated `Screen-saver` desktop.)
+    pub idle_watch_enabled: bool,
+    /// Minutes without input before the watcher starts the screensaver (1..=240).
+    pub idle_minutes: u32,
+    /// Lock the workstation when a watcher-started screensaver is dismissed.
+    pub lock_on_exit: bool,
+    /// Turn the display off this many minutes after the screensaver starts (0 = never).
+    pub display_off_minutes: u32,
+    /// Lock-on-exit mode: also lock when any USB / external device is plugged in (input devices
+    /// such as keyboards always lock). Entering protection means the PC is meant to be locked.
+    pub lock_on_device_change: bool,
+    /// Settings window: navigation rail collapsed to icons (remembered between sessions).
+    pub sidebar_collapsed: bool,
 }
 
 impl Default for Config {
@@ -76,8 +93,38 @@ impl Default for Config {
             custom_audio_path: None,
             custom_video_path: None,
             language: Language::ZhTw,
+            auto_check_updates: true,
+            idle_watch_enabled: false,
+            idle_minutes: 10,
+            lock_on_exit: true,
+            display_off_minutes: 0,
+            lock_on_device_change: true,
+            sidebar_collapsed: false,
         }
     }
+}
+
+/// Rejects config-supplied media paths that are not plain local/UNC file paths:
+/// control characters, over-long strings, Win32 device namespaces (`\\.\`, `\\?\`),
+/// URL schemes (Media Foundation would happily open `http://...`) and NTFS ADS (`file:stream`).
+pub fn is_safe_media_path(p: &str) -> bool {
+    if p.is_empty() || p.len() > 1024 || p.chars().any(|c| c.is_control()) {
+        return false;
+    }
+    let norm = p.replace('/', "\\");
+    if norm.starts_with("\\\\.\\") || norm.starts_with("\\\\?\\") || norm.starts_with("\\??\\") {
+        return false;
+    }
+    if p.contains("://") {
+        return false;
+    }
+    // A colon is only allowed as the drive separator ("C:\...").
+    let colon_ok = match p.find(':') {
+        None => true,
+        Some(1) => p.as_bytes()[0].is_ascii_alphabetic() && !p[2..].contains(':'),
+        Some(_) => false,
+    };
+    colon_ok
 }
 
 impl Config {
@@ -90,6 +137,8 @@ impl Config {
 
     pub fn sanitize(&mut self) {
         self.blur_radius = self.blur_radius.min(60);
+        self.idle_minutes = self.idle_minutes.clamp(1, 240);
+        self.display_off_minutes = self.display_off_minutes.min(240);
         self.glass_strength = if self.glass_strength.is_finite() {
             self.glass_strength.clamp(0.0, 2.0)
         } else {
@@ -100,6 +149,11 @@ impl Config {
         } else {
             0.25
         };
+        for p in [&mut self.custom_audio_path, &mut self.custom_video_path] {
+            if p.as_deref().map(|s| !is_safe_media_path(s)).unwrap_or(false) {
+                *p = None;
+            }
+        }
         self.audio_volume = if self.audio_volume.is_finite() {
             self.audio_volume.clamp(0.0, 1.0)
         } else {
@@ -116,6 +170,17 @@ impl Config {
             }
         }
         Self::default()
+    }
+
+    /// Persists only the sidebar state, without saving other edits that are still pending in
+    /// the settings window (those are written by Apply / Save).
+    pub fn save_sidebar_collapsed(collapsed: bool) -> Result<(), String> {
+        let mut on_disk = Self::load();
+        if on_disk.sidebar_collapsed == collapsed {
+            return Ok(());
+        }
+        on_disk.sidebar_collapsed = collapsed;
+        on_disk.save()
     }
 
     pub fn save(&self) -> Result<(), String> {
@@ -148,5 +213,24 @@ mod tests {
         let parsed: Config = serde_json::from_str(&json).unwrap();
         assert_eq!(parsed.blur_radius, cfg.blur_radius);
         assert_eq!(parsed.background_mode, BackgroundMode::Blur);
+    }
+
+    #[test]
+    fn media_path_filter() {
+        assert!(is_safe_media_path(r"C:\Videos\a.mp4"));
+        assert!(is_safe_media_path(r"\\nas\share\a.mp4"));
+        for bad in [
+            "",
+            "http://evil/x.mp4",
+            r"\\.\PhysicalDrive0",
+            r"\\?\C:\a.mp4",
+            r"C:\a.mp4:evil",
+            "C:\\a\u{0}.mp4",
+        ] {
+            assert!(!is_safe_media_path(bad), "{bad}");
+        }
+        let mut c = Config { custom_video_path: Some("https://x/y".into()), ..Config::default() };
+        c.sanitize();
+        assert!(c.custom_video_path.is_none());
     }
 }

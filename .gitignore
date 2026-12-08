@@ -3,3 +3,8 @@
 *.scr
 *.exe
 *.pdb
+
+# minisign / tauri signer PRIVATE keys must never be committed
+*.key
+*.minisign
+!assets/updater.pub

@@ -69,12 +69,17 @@ pub fn solid_background(w: usize, h: usize, rgb: [u8; 3]) -> Vec<u8> {
     buf
 }
 
+pub const MAX_BLUR_RADIUS: u32 = 200;
+
 /// Applies dimming and optional fast multi-pass Gaussian-approximated box blur to BGRA8 buffer.
 pub fn blur_and_dim_bgra(buf: &mut [u8], w: usize, h: usize, radius: u32, dim_opacity: f32) {
     if w == 0 || h == 0 || buf.len() < w * h * 4 {
         return;
     }
 
+    // Defence in depth: callers clamp via Config::sanitize, but never trust it here
+    // (a huge radius would overflow the running sums and loop for minutes).
+    let radius = radius.min(MAX_BLUR_RADIUS);
     if radius > 0 {
         // Downsample for large radii to keep startup instant (<20ms even on 4K)
         let scale = if radius >= 16 {

@@ -1,89 +1,136 @@
 name: Release
 
+# Run by pushing a tag vX.Y.Z (or manually via "Run workflow" *on that tag*).
 on:
   push:
     tags:
       - 'v*'
   workflow_dispatch:
-    inputs:
-      tag:
-        description: 'Release tag (e.g. v1.0.0)'
-        required: true
-        default: 'v1.0.0'
 
+# Least privilege by default; each job asks only for what it needs.
 permissions:
-  contents: write
+  contents: read
 
 jobs:
-  build-and-release:
+  # 1) Build & test. No secrets, read-only token. Third-party build scripts run only here.
+  build:
     runs-on: windows-latest
     steps:
+      # Third-party actions are pinned to commit SHAs (tag in the trailing comment).
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
       - name: Install Rust stable toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
 
       - name: Rust cache
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
-      - name: Run tests
-        run: cargo test --locked
+      - name: Validate tag (must be vX.Y.Z and equal Cargo.toml version)
+        shell: pwsh
+        env:
+          REF_NAME: ${{ github.ref_name }}
+          REF_TYPE: ${{ github.ref_type }}
+        run: |
+          if ($env:REF_TYPE -ne 'tag') { throw "Run this workflow on a tag (got $env:REF_TYPE '$env:REF_NAME')." }
+          if ($env:REF_NAME -notmatch '^v\d+\.\d+\.\d+$') { throw "Invalid tag '$env:REF_NAME' (expected vX.Y.Z)" }
+          $ver = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1).Matches[0].Groups[1].Value
+          if ("v$ver" -ne $env:REF_NAME) { throw "Tag $env:REF_NAME does not match Cargo.toml version v$ver" }
 
-      - name: Build release binary
-        run: cargo build --release --locked
+      - name: Run tests (incl. adversarial suite + updater key gate)
+        env:
+          BA_REQUIRE_UPDATER_KEY: '1'
+        run: cargo test --locked -- --test-threads=1
 
-      - name: Prepare dist artifacts
+      - name: Build release binary (path-remapped)
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Force -Path dist | Out-Null
-          Copy-Item -Force "target/release/BadAppleScreenSaver-rs.exe" "dist/BadAppleScreenSaver-rs.scr"
-          @'
-          @echo off
-          setlocal
-          title Bad Apple!! rs - Uninstall
+          $env:RUSTFLAGS = "--remap-path-prefix=$env:USERPROFILE=~ --remap-path-prefix=${{ github.workspace }}=/src"
+          cargo build --release --locked
 
-          echo [1/3] Checking Administrator privileges...
-          net session >nul 2>&1
-          if %errorlevel% neq 0 (
-              echo Requesting Administrator privileges...
-              powershell -NoProfile -Command "Start-Process -FilePath '%~f0' -Verb RunAs"
-              exit /b
-          )
+      - name: Adversarial / hardening checks on the release binary
+        shell: pwsh
+        run: ./scripts/adversarial-check.ps1 -SkipBuild -SkipTests
 
-          echo [2/3] Stopping running screensaver processes and removing .scr files...
-          taskkill /F /IM BadAppleScreenSaver-rs.scr >nul 2>&1
-          taskkill /F /IM BadAppleScreenSaver-rs.exe >nul 2>&1
+      - name: Package + write update manifest (unsigned)
+        shell: pwsh
+        run: ./scripts/build.ps1 -SkipTests -SkipBuild -Package
 
-          if exist "%SystemRoot%\System32\BadAppleScreenSaver-rs.scr" del /F /Q "%SystemRoot%\System32\BadAppleScreenSaver-rs.scr"
-          if exist "%SystemRoot%\SysWOW64\BadAppleScreenSaver-rs.scr" del /F /Q "%SystemRoot%\SysWOW64\BadAppleScreenSaver-rs.scr"
+      - name: Upload unsigned dist
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: dist-unsigned
+          path: dist/
+          if-no-files-found: error
+          retention-days: 3
 
-          echo [3/3] Clearing Windows screensaver registry entry and config...
-          powershell -NoProfile -Command "$p='HKCU:\Control Panel\Desktop'; $v=(Get-ItemProperty -Path $p -Name 'SCRNSAVE.EXE' -ErrorAction SilentlyContinue).'SCRNSAVE.EXE'; if ($v -and ($v -like '*BadAppleScreenSaver-rs*')) { Remove-ItemProperty -Path $p -Name 'SCRNSAVE.EXE' -ErrorAction SilentlyContinue }"
-          if exist "%APPDATA%\BadAppleScreenSaver" rmdir /S /Q "%APPDATA%\BadAppleScreenSaver"
+  # 2) Sign the manifest. Runs in the protected `release` Environment (required reviewer +
+  #    v* tags only). Does NOT check out or build code; the private key never meets cargo.
+  sign:
+    needs: build
+    runs-on: ubuntu-latest
+    environment: release
+    permissions: {}
+    steps:
+      - name: Download unsigned dist
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: dist-unsigned
+          path: dist
 
-          echo.
-          echo Uninstall complete!
-          pause
-          '@ | Set-Content -Encoding ASCII "dist/uninstall.bat"
-          Compress-Archive -Force -Path "dist/BadAppleScreenSaver-rs.scr", "dist/uninstall.bat", "README.md", "README.en.md", "README.ja.md" -DestinationPath "dist/BadAppleScreenSaver-rs-win64.zip"
+      - name: Sign update manifest (minisign via tauri signer, pinned version)
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.BA_UPDATER_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.BA_UPDATER_KEY_PASSWORD }}
+        run: |
+          test -n "$TAURI_SIGNING_PRIVATE_KEY" || { echo "::error::Secret BA_UPDATER_KEY is missing in the 'release' Environment"; exit 1; }
+          npx --yes @tauri-apps/cli@2.12.5 signer sign dist/BadAppleScreenSaver-rs.update.json
+          test -s dist/BadAppleScreenSaver-rs.update.json.sig
 
-      - name: Resolve release tag
-        id: tag
+      - name: Upload signature
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: manifest-signature
+          path: dist/BadAppleScreenSaver-rs.update.json.sig
+          if-no-files-found: error
+          retention-days: 3
+
+  # 3) Verify the signature with the key embedded in the binary itself, then publish.
+  publish:
+    needs: sign
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download unsigned dist
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: dist-unsigned
+          path: dist
+
+      - name: Download signature
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: manifest-signature
+          path: dist
+
+      - name: Self-verify (embedded public key must accept the signature)
         shell: pwsh
         run: |
-          if ("${{ github.event_name }}" -eq "workflow_dispatch") {
-            echo "name=${{ inputs.tag }}" >> $env:GITHUB_OUTPUT
-          } else {
-            echo "name=${{ github.ref_name }}" >> $env:GITHUB_OUTPUT
-          }
+          $p = Start-Process -FilePath "dist/BadAppleScreenSaver-rs.scr" -ArgumentList '--verify-update', "`"$PWD\dist`"" -Wait -PassThru -NoNewWindow
+          if ($p.ExitCode -ne 0) { throw "Signature self-check failed (exit $($p.ExitCode)). Does assets/updater.pub match the BA_UPDATER_KEY secret?" }
 
       - name: Create GitHub Release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
-          tag_name: ${{ steps.tag.outputs.name }}
-          name: Bad Apple!! rs ${{ steps.tag.outputs.name }}
+          tag_name: ${{ github.ref_name }}
+          name: Bad Apple!! rs ${{ github.ref_name }}
           generate_release_notes: true
           files: |
             dist/BadAppleScreenSaver-rs.scr
             dist/BadAppleScreenSaver-rs-win64.zip
+            dist/BadAppleScreenSaver-rs.update.json
+            dist/BadAppleScreenSaver-rs.update.json.sig
+            dist/SHA256SUMS.txt
