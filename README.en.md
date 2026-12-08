@@ -78,15 +78,15 @@ Since Windows 8, a screensaver started by Windows runs on a separate screen wher
 
 ## Publisher setup (one-time) & releasing
 
-Updates are verified with a **minisign** signature: the public key is compiled in from `assets/updater.pub`, the private key lives only in the protected GitHub `release` Environment.
+An update is installed only when **two independent signatures** verify: the CI **minisign** signature over the update manifest (key in the protected GitHub `release` Environment, public key compiled in from `assets/updater.pub`), and the maintainer's **YubiKey (OpenPGP) approval** over version + SHA-256 of the `.scr` (`BadAppleScreenSaver-rs.approval.asc`, approver keys compiled in from `assets/release-approvers.pub`). A compromised GitHub account, workflow or minisign key alone cannot ship an update. Same scheme as CBXShell-RS.
 
-1. `npx @tauri-apps/cli@2 signer generate -w "$HOME\.tauri\badapple.key"` (set a password).
-2. Paste the content of `badapple.key.pub` into `assets/updater.pub` and commit it. **Never commit the private key**; back it up offline.
-3. **Settings › Environments**: create `release`, enable **Required reviewers**, restrict deployments to tags `v*`, add secrets `BA_UPDATER_KEY` (content of `badapple.key`) and `BA_UPDATER_KEY_PASSWORD` (empty string if none).
-4. Recommended: a Ruleset for `refs/tags/v*` (admins only) and no force-push on the default branch.
-5. Release: bump `version` in `Cargo.toml`, commit, `git tag vX.Y.Z`, `git push origin main --tags`, then approve the `sign` job in Actions.
+1. YubiKey: `powershell -ExecutionPolicy Bypass -File scripts\setup-gpg-signing.ps1` (uses the Ed25519 GnuPG key already on the YubiKey; enables signed commits/tags, the `pre-push` hook, and checks `assets/release-approvers.pub`). Recommended: `ykman openpgp keys set-touch sig on`. Your GPG public key must be on GitHub (CI verifies tags against `https://github.com/<owner>.gpg`).
+2. `npx @tauri-apps/cli@2 signer generate -w "$HOME\.tauri\badapple.key"` (set a password); paste `badapple.key.pub` into `assets/updater.pub` and commit. **Never commit the private key**; back it up offline.
+3. **Settings › Environments**: create `release`, enable **Required reviewers**, restrict deployments to tags `v*`, add secrets `BA_UPDATER_KEY` (content of `badapple.key`) and `BA_UPDATER_KEY_PASSWORD` (only if the key has a password — GitHub rejects empty secrets).
+4. Recommended: a Ruleset for `refs/tags/v*` (admins only), **Require signed commits** and no force-push on the default branch. Install GitHub CLI (`gh auth login`).
+5. Release: bump `version` in `Cargo.toml`, commit, `git tag -s vX.Y.Z -m vX.Y.Z`, push `main` and the tag, approve the `sign` job in Actions (CI creates a **draft** release), then run `scripts\approve-release.ps1 -Tag vX.Y.Z` to sign the approval with the YubiKey and publish.
 
-Local build output: `dist\BadAppleScreenSaver-rs.scr` (`.\scripts\build.ps1`; `-Sign` also creates the signed update manifest). Do not replace the public key directly once released — add the new key as an extra line in `assets/updater.pub`, ship that version signed with the old key, then switch.
+Local build output: `dist\BadAppleScreenSaver-rs.scr` (`.\scripts\build.ps1`; `-Sign` also creates the signed update manifest). Do not replace a released key directly — add the new key as an extra line (`assets/updater.pub` / `assets/release-approvers.pub`), ship that version signed/approved with the old key, then switch. Keep a backup YubiKey listed as a second approver.
 
 ---
 

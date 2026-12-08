@@ -478,6 +478,7 @@ checksum = "f2032f911046de80f0a198e0901378627c33f59ea0ac00e363d481118bd70a53"
 name = "bad_apple_screensaver"
 version = "1.1.0"
 dependencies = [
+ "ed25519-compact",
  "eframe",
  "minisign-verify",
  "rfd",
@@ -1026,6 +1027,12 @@ dependencies = [
  "bytemuck",
  "emath",
 ]
+
+[[package]]
+name = "ed25519-compact"
+version = "2.6.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9547879431a90e352a35863a54416d92898a787b9af09e6ae2e09a96bd78be80"
 
 [[package]]
 name = "eframe"

@@ -175,6 +175,11 @@ try {
     $keyLines = @(($pub -split "`n") | ForEach-Object { $_.Trim() } | Where-Object { $_ -and -not $_.StartsWith('#') })
     if ($keyLines.Count -gt 0) { Pass "assets/updater.pub contains $($keyLines.Count) key line(s)" }
     else { Warn "assets/updater.pub has no public key: this build can check but NOT install updates (release CI will fail)" }
+    $appr = Get-Content -Raw (Join-Path $Root 'assets\release-approvers.pub') -ErrorAction SilentlyContinue
+    $apprLines = @(($appr -split "`n") | ForEach-Object { $_.Trim() } | Where-Object { $_ -match '^openpgp ssh-ed25519 [A-Za-z0-9+/=]+' })
+    if ($apprLines.Count -gt 0) { Pass "assets/release-approvers.pub lists $($apprLines.Count) YubiKey approver key(s)" }
+    else { Warn "assets/release-approvers.pub has no YubiKey approver: updates would need only the CI minisign key (release CI will fail)" }
+    if ($appr -match '@') { Fail "assets/release-approvers.pub contains an e-mail address (export with gpg --export-ssh-key only)" }
     $priv = Get-ChildItem -Path $Root -Recurse -File -Include *.key, *.minisign, *.secret -ErrorAction SilentlyContinue |
         Where-Object { $_.FullName -notmatch '\\target\\' }
     if ($priv) { $priv | ForEach-Object { Fail "possible PRIVATE key inside the repository: $($_.FullName)" } }
@@ -260,6 +265,7 @@ try {
         # A syntactically valid signature from the repository's *test* key (not trusted by release builds)
         Copy-Item (Join-Path $Root 'src\update\testdata\fixture.update.json.sig') (Join-Path $evilDir 'BadAppleScreenSaver-rs.update.json.sig')
 
+        Invoke-Case 'verify-update: unknown flag' @('--verify-update', $evilDir, '--force') 5000 @(2)
         Invoke-Case 'apply-update: no args' @('--apply-update') 5000 @(2)
         Invoke-Case 'apply-update: extra args' @('--apply-update', $evilDir, 'C:\Windows\System32\x.scr') 5000 @(2)
         Invoke-Case 'apply-update: missing dir' @('--apply-update', (Join-Path $sandbox 'nope')) 5000 @(4)

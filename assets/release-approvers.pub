@@ -1,0 +1,11 @@
+# BadAppleScreenSaver-rs release approvers — maintainer YubiKey (OpenPGP) public keys.
+#
+# Once at least one key is listed here, the updater in builds made from this source refuses any
+# update unless the release also carries BadAppleScreenSaver-rs.approval.asc: a detached
+# OpenPGP signature, made with one of these keys, over
+#   "badapple-rs-release\nversion=<X.Y.Z>\nsha256=<sha256 of BadAppleScreenSaver-rs.scr>\n"
+# (scripts\approve-release.ps1). This is in addition to the CI minisign signature.
+#
+# Format: `openpgp ` + the output of `gpg --export-ssh-key <KEYID>!` (Ed25519 only).
+# scripts\setup-gpg-signing.ps1 appends the key on the inserted YubiKey. No e-mail addresses.
+openpgp ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIJh30x3wfYCxaZamBHE0i2Gy7npw9+n0EJxR8i8UxjkY openpgp:0x411F3603EC032043 (YubiKey OpenPGP)

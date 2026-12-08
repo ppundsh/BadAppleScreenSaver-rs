@@ -1,0 +1,18 @@
+# Keep line endings byte-exact regardless of the checkout machine's core.autocrlf.
+# (GitHub's Windows runners use autocrlf=true, which would turn LF into CRLF.)
+
+# Signed test fixtures: a single changed byte breaks the minisign signature.
+src/update/testdata/** -text
+
+# Embedded / binary assets.
+*.mp4 binary
+*.mp3 binary
+*.ico binary
+*.rgba binary
+assets/updater.pub -text
+
+# Windows batch files need CRLF; everything else in the repo is LF.
+*.bat text eol=crlf
+
+# Git hooks run under sh: keep LF even with core.autocrlf=true on Windows.
+.githooks/* text eol=lf

@@ -2608,7 +2608,7 @@ impl SettingsApp {
 
     fn draw_sbom_card(&self, ui: &mut egui::Ui, s: &Strings) {
         let pal = self.pal;
-        const ITEMS: [(&str, &str, &str); 8] = [
+        const ITEMS: [(&str, &str, &str); 10] = [
             ("windows-rs", "0.58.0", "MIT / Apache-2.0"),
             ("eframe", "0.29.1", "MIT / Apache-2.0"),
             ("egui", "0.29.1", "MIT / Apache-2.0"),
@@ -2616,6 +2616,8 @@ impl SettingsApp {
             ("symphonia", "0.5.5", "MPL-2.0"),
             ("serde / serde_json", "1.0", "MIT / Apache-2.0"),
             ("rfd", "0.15.4", "MIT"),
+            ("minisign-verify", "0.3.0", "MIT"),
+            ("ed25519-compact", "2.6.1", "MIT"),
             ("Media Foundation", "System", "Microsoft Corp."),
         ];
         egui::Frame::none()

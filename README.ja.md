@@ -78,15 +78,15 @@ Windows 8 以降、Windows が自動起動したスクリーンセーバーは�
 
 ## 発行者設定（初回のみ）とリリース
 
-更新は **minisign** 署名で検証します。公開鍵は `assets/updater.pub` からビルドに組み込まれ、秘密鍵は保護された GitHub `release` Environment にのみ保存します。
+更新は **2 つの独立した署名**が両方とも検証できた場合のみインストールされます。CI の **minisign** 署名（秘密鍵は保護された GitHub `release` Environment、公開鍵は `assets/updater.pub` から組み込み）と、メンテナーの **YubiKey（OpenPGP）承認署名**（バージョン＋`.scr` の SHA-256 に対する `BadAppleScreenSaver-rs.approval.asc`、承認者の鍵は `assets/release-approvers.pub` から組み込み）です。GitHub アカウント・ワークフロー・minisign 鍵のいずれかが侵害されても、それだけでは更新を配信できません。CBXShell-RS と同じ方式です。
 
-1. `npx @tauri-apps/cli@2 signer generate -w "$HOME\.tauri\badapple.key"`（パスワード設定推奨）。
-2. `badapple.key.pub` の内容を `assets/updater.pub` に貼り付けてコミット。**秘密鍵はコミットしない**でください（オフラインでバックアップ）。
-3. **Settings › Environments** で `release` を作成し、**Required reviewers** を有効化、デプロイ対象をタグ `v*` に限定、シークレット `BA_UPDATER_KEY`（`badapple.key` の内容）と `BA_UPDATER_KEY_PASSWORD`（なければ空文字）を追加。
-4. 推奨：`refs/tags/v*` を管理者のみに制限する Ruleset、既定ブランチの force push 禁止。
-5. リリース：`Cargo.toml` の `version` を更新してコミット → `git tag vX.Y.Z` → `git push origin main --tags` → Actions で `sign` ジョブを承認。
+1. YubiKey：`powershell -ExecutionPolicy Bypass -File scripts\setup-gpg-signing.ps1`（YubiKey 上の既存 Ed25519 GnuPG 鍵を使用し、コミット／タグ署名、`pre-push` フック、`assets/release-approvers.pub` を設定）。推奨：`ykman openpgp keys set-touch sig on`。GPG 公開鍵を GitHub に登録しておく必要があります。
+2. `npx @tauri-apps/cli@2 signer generate -w "$HOME\.tauri\badapple.key"`（パスワード設定推奨）→ `badapple.key.pub` の内容を `assets/updater.pub` に貼り付けてコミット。**秘密鍵はコミットしない**でください。
+3. **Settings › Environments** で `release` を作成し、**Required reviewers** を有効化、デプロイ対象をタグ `v*` に限定、シークレット `BA_UPDATER_KEY`（`badapple.key` の内容）と `BA_UPDATER_KEY_PASSWORD`（パスワードを設定した場合のみ。GitHub は空のシークレットを受け付けません）を追加。
+4. 推奨：`refs/tags/v*` を管理者のみに制限する Ruleset、既定ブランチの **Require signed commits** と force push 禁止。GitHub CLI をインストール（`gh auth login`）。
+5. リリース：`Cargo.toml` の `version` を更新してコミット → `git tag -s vX.Y.Z -m vX.Y.Z` → `main` とタグを push → Actions で `sign` を承認（CI は**下書き** Release を作成）→ `scripts\approve-release.ps1 -Tag vX.Y.Z` で YubiKey 承認署名を付けて公開。
 
-ローカルビルドの出力：`dist\BadAppleScreenSaver-rs.scr`（`.\scripts\build.ps1`、`-Sign` で署名付き更新マニフェストも生成）。公開済みの公開鍵は直接置き換えず、新しい鍵を `assets/updater.pub` に追記した版を旧鍵で署名して配布してから切り替えてください。
+ローカルビルドの出力：`dist\BadAppleScreenSaver-rs.scr`（`.\scripts\build.ps1`、`-Sign` で署名付き更新マニフェストも生成）。公開済みの鍵は直接置き換えず、新しい鍵を追記した版を旧鍵で署名・承認して配布してから切り替えてください。予備の YubiKey も承認者として登録しておくことを推奨します。
 
 ---
 
