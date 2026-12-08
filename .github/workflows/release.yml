@@ -25,6 +25,32 @@ jobs:
       - name: Install Rust stable toolchain
         uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
 
+      # Only the maintainer's YubiKey can start a release: the tag must be an OpenPGP-signed
+      # (git tag -s) annotated tag whose key is listed in assets/release-approvers.pub.
+      - name: Verify tag is signed by a release approver (YubiKey OpenPGP)
+        shell: pwsh
+        env:
+          REF_NAME: ${{ github.ref_name }}
+          OWNER: ${{ github.repository_owner }}
+        run: |
+          if ($env:REF_NAME -notmatch '^v\d+\.\d+\.\d+$') { throw "Invalid tag '$env:REF_NAME' (expected vX.Y.Z)" }
+          $tag = $env:REF_NAME
+          $gpg = 'C:\Program Files\Git\usr\bin\gpg.exe'
+          git fetch --force --no-tags origin "refs/tags/${tag}:refs/tags/$tag"
+          if ((git cat-file -t "refs/tags/$tag") -ne 'tag') { throw "$tag is a lightweight tag; create it with: git tag -s $tag -m $tag" }
+          Invoke-WebRequest "https://github.com/$env:OWNER.gpg" -OutFile "$env:RUNNER_TEMP/owner.gpg"
+          & $gpg --batch --import "$env:RUNNER_TEMP/owner.gpg"
+          $raw = git -c gpg.program="$gpg" verify-tag --raw $tag 2>&1 | Out-String
+          if ($LASTEXITCODE -ne 0) { throw "tag signature invalid`n$raw" }
+          $fpr = ([regex]'VALIDSIG ([0-9A-F]{40})').Match($raw).Groups[1].Value
+          if (-not $fpr) { throw "no valid signature on $tag`n$raw" }
+          $ssh = (& $gpg --export-ssh-key "$fpr!") -split '\s+'
+          $line = "openpgp $($ssh[0]) $($ssh[1])"
+          if (-not (Select-String -LiteralPath assets/release-approvers.pub -SimpleMatch $line -Quiet)) {
+            throw "tag signed by $fpr, which is not listed in assets/release-approvers.pub"
+          }
+          Write-Host "Tag $tag signed by release approver $fpr"
+
       - name: Rust cache
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
@@ -97,7 +123,9 @@ jobs:
           if-no-files-found: error
           retention-days: 3
 
-  # 3) Verify the signature with the key embedded in the binary itself, then publish.
+  # 3) Verify the signature with the key embedded in the binary itself, then create a DRAFT.
+  #    Drafts are invisible to the updater (releases/latest). The maintainer publishes it with
+  #    scripts\approve-release.ps1, which adds the YubiKey approval signature first.
   publish:
     needs: sign
     runs-on: windows-latest
@@ -122,9 +150,10 @@ jobs:
           $p = Start-Process -FilePath "dist/BadAppleScreenSaver-rs.scr" -ArgumentList '--verify-update', "`"$PWD\dist`"" -Wait -PassThru -NoNewWindow
           if ($p.ExitCode -ne 0) { throw "Signature self-check failed (exit $($p.ExitCode)). Does assets/updater.pub match the BA_UPDATER_KEY secret?" }
 
-      - name: Create GitHub Release
+      - name: Create draft GitHub Release (published after YubiKey approval)
         uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
+          draft: true
           tag_name: ${{ github.ref_name }}
           name: Bad Apple!! rs ${{ github.ref_name }}
           generate_release_notes: true

@@ -321,6 +321,39 @@ fn adv_signed_manifest_rejects_every_mutation() {
     }
 }
 
+/// YubiKey approval: hostile armor / packets never panic, and an approval never verifies for
+/// any other version, binary hash or key set. (Mutated *unhashed* parts of a genuine signature
+/// may still verify -- they are not signed by design -- but only for the original statement.)
+#[test]
+fn adv_release_approval_is_bound_and_robust() {
+    use crate::update::approval::{parse_approver_keys, tests as fx, verify_approval};
+    let keys = parse_approver_keys(fx::APPROVERS);
+    let good = fx::fixture_hash();
+    let mut rng = Rng(0xA99_0A1);
+    let seeds = [fx::SIG_SHA512, fx::SIG_SHA256, fx::SIG_SUBKEY];
+    let tokens = ["-----BEGIN PGP SIGNATURE-----", "\n\n", "=", "iHUE", "\r\n", "A"];
+    for i in 0..iters() {
+        let seed = *rng.pick(&seeds);
+        let m = mutate(&mut rng, seed.as_bytes(), &tokens);
+        let mut other_hash = good;
+        other_hash[rng.below(32)] ^= 1 << rng.below(8);
+        let other_ver = Version(1, 2, 3 + 1 + rng.below(5) as u32);
+        oracle("approval", i, Duration::from_millis(50), || {
+            let _ = verify_approval(&m, Version(1, 2, 3), &good, &keys);
+            assert!(
+                verify_approval(&m, Version(1, 2, 3), &other_hash, &keys).is_err(),
+                "iteration {i}: approval accepted for another binary"
+            );
+            assert!(
+                verify_approval(&m, other_ver, &good, &keys).is_err(),
+                "iteration {i}: approval accepted for another version"
+            );
+            assert!(verify_approval(&m, Version(1, 2, 3), &good, &[]).is_err());
+            let _ = parse_approver_keys(&String::from_utf8_lossy(&m));
+        });
+    }
+}
+
 #[test]
 fn adv_public_key_parser_never_panics() {
     let mut rng = Rng(0x0_9E7);

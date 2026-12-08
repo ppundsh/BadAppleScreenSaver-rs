@@ -13,6 +13,8 @@ path = "src/main.rs"
 [dependencies]
 eframe = "0.29"
 minisign-verify = "0.3.0"
+# Ed25519 verification of the maintainer's YubiKey (OpenPGP) release approval; no dependencies.
+ed25519-compact = { version = "2", default-features = false }
 rfd = "0.15"
 rodio = { version = "0.20", features = ["symphonia-mp3", "symphonia-vorbis", "symphonia-wav"] }
 serde = { version = "1.0", features = ["derive"] }

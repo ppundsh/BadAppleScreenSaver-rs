@@ -210,12 +210,18 @@ pub struct ReleaseInfo {
     pub scr: Option<AssetInfo>,
     pub manifest: Option<AssetInfo>,
     pub manifest_sig: Option<AssetInfo>,
+    /// Maintainer YubiKey approval (`BadAppleScreenSaver-rs.approval.asc`), see `approval.rs`.
+    pub approval: Option<AssetInfo>,
 }
 
 impl ReleaseInfo {
-    /// All three assets needed for a signed, verifiable install are present.
+    /// All assets needed for a signed, verifiable install are present (the YubiKey approval
+    /// only when this build requires one).
     pub fn is_installable(&self) -> bool {
-        self.scr.is_some() && self.manifest.is_some() && self.manifest_sig.is_some()
+        self.scr.is_some()
+            && self.manifest.is_some()
+            && self.manifest_sig.is_some()
+            && (self.approval.is_some() || !super::approval::approval_required())
     }
 }
 
@@ -288,6 +294,10 @@ pub fn parse_release_json(data: &[u8]) -> Result<ReleaseInfo, String> {
         scr: pick(ASSET_SCR, MAX_SCR_BYTES),
         manifest: pick(ASSET_MANIFEST, MAX_MANIFEST_BYTES),
         manifest_sig: pick(ASSET_MANIFEST_SIG, MAX_SIG_BYTES),
+        approval: pick(
+            super::approval::ASSET_APPROVAL,
+            super::approval::MAX_APPROVAL_BYTES,
+        ),
     })
 }
 

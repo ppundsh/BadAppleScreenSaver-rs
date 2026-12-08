@@ -1,6 +1,6 @@
-# 安全性審查與對抗性檢查（v1.2.0）
+# 安全性審查與對抗性檢查（v1.1.0）
 
-本文件記錄 v1.0.0 → v1.2.0 的安全性審查結果、修補方式，以及對抗性檢查（adversarial check）的設計。
+本文件記錄 v1.0.0 → v1.1.0 的安全性審查結果、修補方式，以及對抗性檢查（adversarial check）的設計。
 架構與慣例參考姊妹專案 CBXShell-RS（`doc/security.md`、`cbx-core/src/adversarial_tests.rs`）。
 
 ## 威脅模型
@@ -31,7 +31,7 @@
 
 > 開發期間對抗性測試抓到一個問題：早期版本的 `SHA256SUMS.txt` 解析器遇到第 64 個位元組落在多位元組 UTF-8 字元中間時會 panic。改為 minisign 模式後客戶端已不再解析該檔。
 
-## 版本檢測與更新的安全設計（minisign 簽章）
+## 版本檢測與更新的安全設計（minisign 簽章＋YubiKey 核准）
 
 1. **只有設定介面會連線**；`/s`、`/p` 永不連線（腳本以原始碼掃描強制）。
 2. 透過系統 **WinHTTP**（系統憑證庫、TLS 1.2/1.3），**手動**處理轉址（最多 5 次），每一跳的主機都必須在允許清單：`api.github.com`、`github.com`、`objects.githubusercontent.com`、`release-assets.githubusercontent.com`。
@@ -42,9 +42,20 @@
    - `product`、`file` 相符，`version` 等於 Release tag **且大於目前版本**（防降版／重放）；
    - 下載的 `.scr` 大小與 SHA-256 符合已簽清單，且為 x64 PE32+ 映像。
    GitHub 帳號遭入侵時，攻擊者沒有私鑰也無法讓客戶端接受更新。
+5b. **第二道簽章：維護者 YubiKey 核准**（與 CBXShell-RS 相同）。只靠 CI 的 minisign 私鑰時，GitHub 帳號、Actions 工作流程或 Secrets 任何一處被入侵都可能推送「簽章正確」的惡意更新，因此每個版本還需要 `BadAppleScreenSaver-rs.approval.asc`：維護者在自己電腦上以 YubiKey（OpenPGP 卡片，私鑰無法匯出；PIN，設定 `set-touch sig on` 後還要觸碰）對下列文字做的分離式簽章：
+   ```
+   badapple-rs-release
+   version=<版本>
+   sha256=<.scr 的 SHA-256>
+   ```
+   - 客戶端以**下載內容自己算出的** SHA-256 與已簽清單的版本重組這段文字，因此核准無法挪用到其他版本或其他檔案；
+   - 只接受 `assets/release-approvers.pub` 列出的 Ed25519 金鑰（`gpg --export-ssh-key` 的公開金鑰值，不含 email），只接受二進位文件簽章（拒絕 `--textmode`／`--clearsign`），雜湊限 SHA-256／SHA-512；
+   - 只要 `release-approvers.pub` 有金鑰就**一定要**核准（下載、提權 helper、`--verify-update --approval` 三處都驗證）；
+   - CI 只建立**草稿** Release（不會出現在 `releases/latest`），由 `scripts\approve-release.ps1` 在本機確認 SHA-256、簽核准、以該版本自身的更新器驗證後才上傳並發布；
+   - CI 也要求標籤是 `release-approvers.pub` 裡的金鑰以 `git tag -s` 簽的，`pre-push` hook 擋下未簽章的 commit／tag。
 6. 套用：已驗證的位元組留在記憶體，以「重新命名舊檔 → 寫入新檔 → 失敗則回滾」取代目前執行檔。需要系統管理員權限時以 UAC 執行**目前已安裝**的執行檔 `--apply-update <暫存資料夾>`；提權行程**不信任命令列**，以自己內建的公鑰重新驗證簽章與雜湊、檢查防降版，且**只寫入自己的路徑**。
 7. 未設定公鑰的建置只能檢查更新、無法安裝；Release CI 以 `BA_REQUIRE_UPDATER_KEY=1` 阻擋未設定公鑰的發行，`publish` job 也會用建好的執行檔自我驗證簽章後才發佈。
-8. 換金鑰：在 `assets/updater.pub` 追加新公鑰（可同時信任多把）→ 以舊私鑰發行過渡版 → 再改用新私鑰。
+8. 換金鑰：在 `assets/updater.pub`（或 `assets/release-approvers.pub`）追加新金鑰（可同時信任多把）→ 以舊私鑰發行過渡版 → 再改用新私鑰。
 
 ## 閒置偵測模式與「結束後自動鎖定電腦」
 

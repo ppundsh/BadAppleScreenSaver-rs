@@ -36,7 +36,7 @@
   - 內建已對齊時間軸與畫質的 **16:9（AI 延伸滿版 · 1920×1080）** 與 **4:3（高畫質裁切 · 1440×1080）** 雙版本 MP4 及同步音軌，並支援雙線性銳化縮放、多螢幕同步輸出與自訂外部 `.mp4` 影片／`.mp3`、`.wav`、`.ogg` 音訊。
 
 - **版本檢測與自動更新（v1.2.0）**：
-  - 側欄顯示 `版本 • ● 狀態`（與 CBXShell-RS 一致），「關於」頁可檢查更新、下載並安裝。更新僅自 GitHub Releases 以 HTTPS 取得，且必須通過內建公鑰的 **minisign 簽章**驗證與 SHA-256 比對才會取代；螢幕保護模式 (`/s`、`/p`) 永不連線。安全設計詳見 [docs/security.zh-TW.md](docs/security.zh-TW.md)。
+  - 側欄顯示 `版本 • ● 狀態`（與 CBXShell-RS 一致），「關於」頁可檢查更新、下載並安裝。更新僅自 GitHub Releases 以 HTTPS 取得，且必須通過內建公鑰的 **minisign 簽章**、維護者 **YubiKey 核准簽章**與 SHA-256 比對才會取代；螢幕保護模式 (`/s`、`/p`) 永不連線。安全設計詳見 [docs/security.zh-TW.md](docs/security.zh-TW.md)。
 
 ---
 
@@ -91,28 +91,55 @@
 
 ## 發行者設定（一次性）
 
-自動更新以 **minisign** 簽章驗證：公鑰編譯進程式，私鑰只存在 GitHub 受保護的 `release` Environment。
+自動更新需要**兩道獨立簽章**都通過才會安裝：
 
-1. **產生 minisign 金鑰**（建議設定密碼）：
+| 簽章 | 誰持有 | 證明什麼 |
+|---|---|---|
+| minisign（`.update.json.sig`） | GitHub `release` Environment 的 Secret | 更新清單是 CI 建置出來的 |
+| YubiKey 核准（`.approval.asc`） | 你的 YubiKey（OpenPGP，私鑰無法匯出） | 你親自確認了**這個版本號＋這個 .scr 的 SHA-256** |
+
+因此即使 GitHub 帳號、Actions 或 minisign 私鑰被入侵，也無法推送更新給使用者。做法與 CBXShell-RS 相同。
+
+1. **YubiKey（GnuPG）**：GnuPG 金鑰已用 `keytocard` 放進 YubiKey 的情況下，在專案根目錄執行：
+
+   ```powershell
+   powershell -ExecutionPolicy Bypass -File scripts\setup-gpg-signing.ps1
+   ```
+
+   它不會建立或修改金鑰，只會：找出 YubiKey 上可簽章的 Ed25519 金鑰；把這個 repo 的 commit／tag 設為一律簽章；啟用 `.githooks/pre-push`（未簽章的 commit／tag 不能推送）；確認公開金鑰值已在 `assets/release-approvers.pub`（目前已列入 `0x411F3603EC032043`）；最後實際簽一次測試。建議再執行 `ykman openpgp keys set-touch sig on`，讓每次簽章都必須觸碰。你的 GPG 公鑰必須已上傳到 GitHub（CI 會從 `https://github.com/ppundsh.gpg` 取得來驗證標籤）。
+2. **minisign 金鑰**（CI 用，建議設定密碼）：
 
    ```powershell
    npx @tauri-apps/cli@2 signer generate -w "$HOME\.tauri\badapple.key"
    ```
 
-   會產生 `badapple.key`（私鑰）與 `badapple.key.pub`（公鑰）。
-
-2. 把 `badapple.key.pub` 的內容貼到 `assets/updater.pub`（檔案開頭的 `#` 說明行可保留），並提交。**私鑰不可提交**（`.gitignore` 已排除 `*.key`），請另外離線備份私鑰與密碼——遺失後已安裝的使用者將無法再自動更新。
+   把 `badapple.key.pub` 的內容貼到 `assets/updater.pub` 並提交。**私鑰不可提交**（`.gitignore` 已排除 `*.key`），請另外離線備份私鑰與密碼。
 3. **GitHub Secrets**：在 **Settings › Environments** 建立名為 `release` 的 Environment，勾選 **Required reviewers**（你自己），「Deployment branches and tags」選 *Selected* 並只加入標籤規則 `v*`，再加入 Environment secrets：
    - `BA_UPDATER_KEY`：私鑰檔案 `badapple.key` 的**內容**
-   - `BA_UPDATER_KEY_PASSWORD`：私鑰密碼（沒有就留空字串）
-4. 建議在 **Settings › Rules › Rulesets** 對 `refs/tags/v*` 限制只有管理員能建立或刪除標籤，並對預設分支禁止 force push。
+   - `BA_UPDATER_KEY_PASSWORD`：私鑰密碼（產生金鑰時有設密碼才需要建；GitHub 不接受空白的 secret）
+4. 建議在 **Settings › Rules › Rulesets** 對 `refs/tags/v*` 限制只有管理員能建立或刪除標籤，並對預設分支開啟 **Require signed commits**、禁止 force push。
+5. 安裝 GitHub CLI 並登入（核准腳本要用）：`winget install GitHub.cli`，然後 `gh auth login`。
 
 ### 發行新版本
-1. 修改 `Cargo.toml` 的 `version`，執行一次 `cargo build` 讓 `Cargo.lock` 同步，提交。
-2. `git tag vX.Y.Z` → `git push origin main --tags`。
-3. GitHub Actions：`build`（測試、建置、對抗性檢查、產生未簽章清單）→ `sign`（等待你在 Actions 頁面按 **Approve**，於 `release` Environment 以私鑰簽章）→ `publish`（用執行檔內嵌公鑰自我驗證簽章後才建立 Release）。
+1. 修改 `Cargo.toml` 的 `version`，執行一次 `cargo build` 讓 `Cargo.lock` 同步，提交（會自動以 YubiKey 簽章）。
+2. 建立**簽章標籤**並推送（需要 YubiKey PIN）：
 
-> 公鑰一旦隨版本發佈就不要直接更換：舊版只認得舊公鑰。必須更換時，把新公鑰**加在** `assets/updater.pub` 的下一行（可同時信任多把），先以舊金鑰發行這個過渡版本，之後再改用新私鑰簽章並移除舊公鑰。
+   ```powershell
+   git tag -s vX.Y.Z -m "vX.Y.Z"
+   git push origin main
+   git push origin vX.Y.Z
+   ```
+
+3. GitHub Actions：`build`（驗證標籤是 `release-approvers.pub` 裡的 YubiKey 簽的、測試、建置、對抗性檢查）→ `sign`（等待你在 Actions 頁面按 **Approve**，以 minisign 私鑰簽章）→ `publish`（用執行檔內嵌公鑰自我驗證後建立**草稿** Release）。草稿不會出現在 `releases/latest`，使用者收不到。
+4. 本機執行核准腳本：
+
+   ```powershell
+   powershell -ExecutionPolicy Bypass -File scripts\approve-release.ps1 -Tag vX.Y.Z
+   ```
+
+   它會驗證標籤簽章、下載草稿並核對更新清單、顯示 `.scr` 的 SHA-256 讓你確認，輸入 `yes` 後用 YubiKey 簽核准，再用這個版本自己的更新器驗證一次，最後上傳 `BadAppleScreenSaver-rs.approval.asc` 並發布。
+
+> 公鑰（minisign 或 YubiKey）一旦隨版本發佈就不要直接更換：舊版只認得舊金鑰。必須更換時，把新金鑰**加在**對應檔案（`assets/updater.pub` 或 `assets/release-approvers.pub`）的下一行，先以舊金鑰發行這個過渡版本，之後再改用新金鑰並移除舊的。建議準備一支備用 YubiKey 並一起列入 `release-approvers.pub`，避免遺失唯一的金鑰後無法再發行更新。
 
 ---
 

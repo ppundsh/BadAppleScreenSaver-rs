@@ -12,6 +12,11 @@
 //!   `release` Environment. The public key(s) are compiled in from `assets/updater.pub`.
 //!   The `.scr` must match the signed size + SHA-256 and be a PE32+ x64 image. The signed
 //!   version must equal the release tag and be newer than the running build (anti-rollback).
+//! * **Second signature from the maintainer's YubiKey** (`approval.rs`): a detached OpenPGP
+//!   signature (`BadAppleScreenSaver-rs.approval.asc`) over version + SHA-256 of the `.scr`,
+//!   made locally by `scripts\approve-release.ps1`. CI only creates a *draft* release, which
+//!   the updater never sees; a compromised GitHub account / CI / minisign key alone cannot
+//!   ship an update. Approver keys are compiled in from `assets/release-approvers.pub`.
 //! * Applying: verified bytes are written next to the running binary (rename-then-write with
 //!   rollback). If that needs admin rights (e.g. System32), the *installed* binary is re-run
 //!   elevated with `--apply-update <staged-dir>`; the elevated instance trusts nothing from the
@@ -19,8 +24,12 @@
 //!   SHA-256 of the bytes it will write, enforces anti-rollback, and only writes to its **own**
 //!   path.
 
+pub mod approval;
 pub mod logic;
 
+use self::approval::{
+    approval_required, embedded_approver_keys, verify_approval, ASSET_APPROVAL, MAX_APPROVAL_BYTES,
+};
 use self::logic::*;
 use std::path::{Path, PathBuf};
 use windows::core::{w, HSTRING, PCWSTR};
@@ -324,11 +333,31 @@ pub fn download_verified(
         return Err("downloaded file is not a 64-bit Windows executable".into());
     }
 
+    // Second signature: the maintainer's YubiKey approval of exactly this version + hash.
+    let approval = if approval_required() {
+        let a_asset = info
+            .approval
+            .as_ref()
+            .ok_or("release has no maintainer (YubiKey) approval; update refused")?;
+        let a = https_get(&a_asset.url, MAX_APPROVAL_BYTES, &mut |_, _| {})?;
+        verify_approval(&a, vm.version, &actual, &embedded_approver_keys())
+            .map_err(|e| format!("maintainer approval invalid: {e}"))?;
+        Some(a)
+    } else {
+        None
+    };
+
     let dir = update_dir()?.join(vm.version.to_string());
     std::fs::create_dir_all(&dir).map_err(|e| format!("create staging dir: {e}"))?;
     write_atomic(&dir.join(ASSET_SCR), &bytes)?;
     write_atomic(&dir.join(ASSET_MANIFEST), &manifest)?;
     write_atomic(&dir.join(ASSET_MANIFEST_SIG), &sig)?;
+    match &approval {
+        Some(a) => write_atomic(&dir.join(ASSET_APPROVAL), a)?,
+        None => {
+            let _ = std::fs::remove_file(dir.join(ASSET_APPROVAL));
+        }
+    }
     Ok(StagedUpdate {
         version: vm.version,
         dir,
@@ -495,6 +524,15 @@ pub fn run_apply_helper(args: &[String]) -> i32 {
     {
         return 7;
     }
+    // Re-check the YubiKey approval with this binary's own approver keys.
+    if approval_required() {
+        let Some(a) = read_capped(&dir.join(ASSET_APPROVAL), MAX_APPROVAL_BYTES) else {
+            return 10;
+        };
+        if verify_approval(&a, vm.version, &vm.sha256, &embedded_approver_keys()).is_err() {
+            return 10;
+        }
+    }
     let Ok(target) = std::env::current_exe() else {
         return 8;
     };
@@ -504,9 +542,17 @@ pub fn run_apply_helper(args: &[String]) -> i32 {
     }
 }
 
-/// `--verify-update <dir>`: release self-check used by CI before publishing. Exit 0 = OK.
+/// `--verify-update <dir> [--approval]`: release self-check. Exit 0 = OK.
+/// CI runs it before the draft release exists (minisign only); `scripts\approve-release.ps1`
+/// runs it with `--approval` after the YubiKey signature was added, to prove the updater of
+/// this very build accepts it.
 pub fn run_verify_release(args: &[String]) -> i32 {
     let Some(dir) = args.first() else { return 2 };
+    let with_approval = match &args[1..] {
+        [] => false,
+        [flag] if flag == "--approval" => true,
+        _ => return 2,
+    };
     let dir = PathBuf::from(dir);
     let (Some(manifest), Some(sig)) = (
         read_capped(&dir.join(ASSET_MANIFEST), MAX_MANIFEST_BYTES),
@@ -532,6 +578,18 @@ pub fn run_verify_release(args: &[String]) -> i32 {
     };
     if bytes.len() as u64 != vm.size || !digest_eq(&Sha256::digest(&bytes), &vm.sha256) {
         return 7;
+    }
+    if with_approval {
+        let keys = embedded_approver_keys();
+        if keys.is_empty() {
+            return 3;
+        }
+        let Some(a) = read_capped(&dir.join(ASSET_APPROVAL), MAX_APPROVAL_BYTES) else {
+            return 4;
+        };
+        if verify_approval(&a, vm.version, &vm.sha256, &keys).is_err() {
+            return 10;
+        }
     }
     0
 }

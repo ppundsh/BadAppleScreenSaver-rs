@@ -44,9 +44,12 @@ adversarial-test approach are deliberately aligned with it (see "Alignment with 
 | `src/glass.rs` | **Liquid Glass** refraction field (pure, tested) |
 | `src/audio.rs` | rodio playback (embedded MP3 or custom file) |
 | `src/update/logic.rs` | pure updater logic: `Version`, URL allow-list, release-JSON validation, SHA-256, base64, minisign key parsing + `verify_manifest`, PE sniff |
+| `src/update/approval.rs` | **YubiKey (OpenPGP) release approval**: statement `badapple-rs-release\nversion=\nsha256=\n`, `release-approvers.pub` parser, OpenPGP v4 Ed25519 signature parser (legacy EdDSA 22 / Ed25519 27, SHA-256/512, binary-document only), `verify_approval` via `ed25519-compact`, SHA-512 |
 | `src/update/mod.rs` | WinHTTP client (manual redirects), download/verify/stage, apply (rename-then-write, UAC helper), `--verify-update` |
 | `src/update/testdata/` | minisign fixtures signed with a throw-away **test** key (never trusted by `assets/updater.pub`) |
 | `assets/updater.pub` | trusted minisign public key(s), compiled in via `include_str!` |
+| `assets/release-approvers.pub` | maintainer YubiKey approver key(s) (`openpgp ssh-ed25519 …`, from `gpg --export-ssh-key KEYID!`), compiled in |
+| `scripts/setup-gpg-signing.ps1` / `approve-release.ps1` / `.githooks/pre-push` | YubiKey signing setup, local approval + publish of the CI draft, refuse unsigned pushes (ported from CBXShell-RS) |
 | `src/settings_ui.rs` | egui Fluent-style UI: custom title bar, sidebar (version • status), General / About tabs, update card, SBOM |
 | `src/i18n.rs` | `Strings` struct + `ZH_TW` / `EN` / `JA` statics |
 | `src/adversarial_tests.rs` | adversarial harness (`#[cfg(test)]`) |
@@ -101,6 +104,14 @@ Outputs: `target\release\BadAppleScreenSaver-rs.exe` (raw), `dist\BadAppleScreen
    buffer that is then written (no TOCTOU). `SHA256SUMS.txt` is published for humans only.
 5. The elevated helper (`--apply-update <dir>`) re-verifies everything with **its own** embedded
    keys and writes only to `current_exe()`. Never add a target path or hash to its argv.
+5b. **Second signature = maintainer YubiKey approval** (`approval.rs`, same scheme as
+   CBXShell-RS). Release asset `BadAppleScreenSaver-rs.approval.asc`: detached, armored,
+   binary-mode (`sig type 0x00`) OpenPGP v4 Ed25519 signature over the exact statement rebuilt
+   from the signed version + SHA-256 of the downloaded `.scr`. Required whenever
+   `assets/release-approvers.pub` lists a key (download, the elevated helper and
+   `--verify-update --approval`). CI publishes only a **draft** (invisible to `releases/latest`);
+   `scripts\approve-release.ps1` signs on the maintainer's machine and publishes. CI also refuses
+   tags that are not `git tag -s` by an approver key. `release_requires_approver_key` gates CI.
 6. No key in `assets/updater.pub` ⇒ check-only mode (install button hidden, UI explains why);
    release CI fails via `release_requires_updater_key`.
 7. Key rotation: add the new key as an extra line, ship that version signed with the old key,
