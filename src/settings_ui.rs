@@ -1,8 +1,10 @@
 use crate::config::{BackgroundMode, Config, Language, OuterFillMode, ScaleMode};
+use crate::watcher;
 use crate::i18n::{strings, Strings};
+use crate::update::{self, ApplyOutcome, CheckOutcome, ReleaseInfo, Version};
 use eframe::egui;
 use std::fs;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use windows::core::w;
 use windows::Win32::Foundation::{BOOL, HWND, LPARAM, RECT};
@@ -13,7 +15,7 @@ use windows::Win32::Graphics::Dwm::{
 use windows::Win32::System::DataExchange::{
     CloseClipboard, GetClipboardData, OpenClipboard,
 };
-use windows::Win32::System::Memory::{GlobalLock, GlobalUnlock};
+use windows::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
 use windows::Win32::System::Registry::{
     RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD,
 };
@@ -207,13 +209,24 @@ fn query_system_theme() -> (bool, egui::Color32) {
     (is_dark, accent)
 }
 
+/// Layout constants taken from CBXShell-RS (`cbx-manager`): title strip 48 px, rail 195 / 60 px,
+/// hamburger 40x36 at y = 2, navigation items 44 px apart, 40 px icon column, 0.20 s animation.
+const TITLEBAR_H: f32 = 48.0;
+const SIDEBAR_W: f32 = 195.0;
+const SIDEBAR_COLLAPSED_W: f32 = 60.0;
+const RAIL_MARGIN: f32 = 10.0;
+const NAV_ITEM_H: f32 = 40.0;
+const NAV_ITEM_GAP: f32 = 4.0;
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ActiveTab {
     General,
+    Mode,
     About,
 }
 
-fn centered_window_pos(win_w: f32, win_h: f32) -> egui::Pos2 {
+/// Primary work area (excludes the taskbar) in logical points: (left, top, width, height).
+fn work_area_logical() -> Option<(f32, f32, f32, f32)> {
     unsafe {
         let mut rc = RECT::default();
         let dpi_scale = (GetDpiForSystem() as f32 / 96.0).max(1.0);
@@ -225,12 +238,40 @@ fn centered_window_pos(win_w: f32, win_h: f32) -> egui::Pos2 {
         )
         .is_ok()
         {
-            let work_w = (rc.right - rc.left) as f32 / dpi_scale;
-            let work_h = (rc.bottom - rc.top) as f32 / dpi_scale;
-            let x = (rc.left as f32 / dpi_scale) + ((work_w - win_w) * 0.5).max(0.0);
-            let y = (rc.top as f32 / dpi_scale) + ((work_h - win_h) * 0.5).max(0.0);
-            return egui::pos2(x, y);
+            return Some((
+                rc.left as f32 / dpi_scale,
+                rc.top as f32 / dpi_scale,
+                (rc.right - rc.left) as f32 / dpi_scale,
+                (rc.bottom - rc.top) as f32 / dpi_scale,
+            ));
         }
+    }
+    None
+}
+
+/// Default window size: tall enough that the longest page (啟動模式) fits without
+/// scrolling, but never larger than the work area so nothing ends up behind the taskbar.
+fn initial_window_size() -> (f32, f32) {
+    const WANT_W: f32 = 860.0;
+    const WANT_H: f32 = 940.0;
+    const EDGE: f32 = 24.0;
+    match work_area_logical() {
+        Some((_, _, w, h)) => (
+            WANT_W.min(w - EDGE).max(MIN_WIN_W.min(w)),
+            WANT_H.min(h - EDGE).max(MIN_WIN_H.min(h)),
+        ),
+        None => (WANT_W, 820.0),
+    }
+}
+
+const MIN_WIN_W: f32 = 740.0;
+const MIN_WIN_H: f32 = 560.0;
+
+fn centered_window_pos(win_w: f32, win_h: f32) -> egui::Pos2 {
+    if let Some((left, top, work_w, work_h)) = work_area_logical() {
+        let x = left + ((work_w - win_w) * 0.5).max(0.0);
+        let y = top + ((work_h - win_h) * 0.5).max(0.0);
+        return egui::pos2(x, y);
     }
     egui::pos2(160.0, 80.0)
 }
@@ -350,14 +391,13 @@ pub fn run_settings() -> Result<(), String> {
         width: 64,
         height: 64,
     };
-    let win_w = 840.0;
-    let win_h = 870.0;
+    let (win_w, win_h) = initial_window_size();
     let pos = centered_window_pos(win_w, win_h);
 
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([win_w, win_h])
-            .with_min_inner_size([740.0, 560.0])
+            .with_min_inner_size([MIN_WIN_W, MIN_WIN_H])
             .with_position(pos)
             .with_decorations(false)
             .with_transparent(true)
@@ -371,6 +411,12 @@ pub fn run_settings() -> Result<(), String> {
         "Bad Apple!! rs",
         options,
         Box::new(move |cc| {
+            let cfg_sidebar_collapsed = cfg.sidebar_collapsed;
+            update::cleanup_stale_backups();
+            let upd: UpdShared = Arc::new(Mutex::new(UpdState::Idle));
+            if cfg.auto_check_updates {
+                spawn_update_check(&upd, &cc.egui_ctx);
+            }
             setup_cjk_font(&cc.egui_ctx);
             apply_fluent_theme(&cc.egui_ctx, &pal);
             enable_win11_backdrop_blur(pal.is_dark);
@@ -387,6 +433,12 @@ pub fn run_settings() -> Result<(), String> {
                 pal,
                 last_theme_check: Instant::now(),
                 title_icon: None,
+                sidebar_collapsed: cfg_sidebar_collapsed,
+                status_seen: String::new(),
+                status_since: Instant::now(),
+                upd,
+                watcher_running: watcher::is_running(),
+                winsaver: watcher::windows_saver_info(),
             }))
         }),
     )
@@ -539,6 +591,57 @@ fn draw_info_icon(painter: &egui::Painter, center: egui::Pos2, r: f32, color: eg
         ],
         egui::Stroke::new(1.6_f32, color),
     );
+}
+
+fn draw_clock_icon(painter: &egui::Painter, center: egui::Pos2, r: f32, color: egui::Color32) {
+    let stroke = egui::Stroke::new(1.4_f32, color);
+    painter.circle_stroke(center, r, stroke);
+    painter.line_segment([center, center + egui::vec2(0.0, -r * 0.62)], stroke);
+    painter.line_segment([center, center + egui::vec2(r * 0.48, r * 0.2)], stroke);
+}
+
+/// Fluent "hamburger" button that collapses / expands the sidebar.
+fn hamburger_button(ui: &mut egui::Ui, pal: &ThemePalette) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(40.0, 36.0), egui::Sense::click());
+    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    let hov = ui.ctx().animate_bool_with_time(resp.id.with("hb_h"), resp.hovered(), 0.1);
+    if hov > 0.01 {
+        let a = if pal.is_dark { 18.0 } else { 12.0 } * hov;
+        let base = if pal.is_dark { 255 } else { 0 };
+        ui.painter().rect_filled(
+            rect,
+            6.0,
+            egui::Color32::from_rgba_unmultiplied(base, base, base, a as u8),
+        );
+    }
+    let c = rect.center();
+    let stroke = egui::Stroke::new(1.4_f32, pal.text_primary);
+    for dy in [-5.0_f32, 0.0, 5.0] {
+        ui.painter().line_segment([egui::pos2(c.x - 7.0, c.y + dy), egui::pos2(c.x + 7.0, c.y + dy)], stroke);
+    }
+    resp
+}
+
+/// Label on the left, Fluent toggle switch on the right. Returns true when toggled.
+fn toggle_row(ui: &mut egui::Ui, pal: &ThemePalette, label: &str, on: &mut bool) -> bool {
+    let mut changed = false;
+    ui.horizontal(|ui| {
+        ui.label(egui::RichText::new(label).color(pal.text_primary));
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if toggle_switch(ui, pal, on).changed() {
+                changed = true;
+            }
+        });
+    });
+    changed
+}
+
+fn status_dot_line(ui: &mut egui::Ui, text: &str, color: egui::Color32) {
+    ui.horizontal_wrapped(|ui| {
+        let (r, _) = ui.allocate_exact_size(egui::vec2(10.0, 14.0), egui::Sense::hover());
+        ui.painter().circle_filled(r.center(), 4.0, color);
+        ui.label(egui::RichText::new(text).color(color));
+    });
 }
 
 fn draw_globe_icon(painter: &egui::Painter, center: egui::Pos2, r: f32, color: egui::Color32) {
@@ -735,7 +838,7 @@ fn sidebar_nav_item(
     label: &str,
 ) -> (bool, egui::Rect, f32) {
     let selected = *current == value;
-    let desired = egui::vec2(ui.available_width(), 36.0);
+    let desired = egui::vec2(ui.available_width(), NAV_ITEM_H);
     let (rect, response) = ui.allocate_exact_size(desired, egui::Sense::click());
     let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
     let mut changed = false;
@@ -767,9 +870,10 @@ fn sidebar_nav_item(
 
         let base_text = lerp_color(pal.text_secondary, pal.text_primary, sel_t.max(hov_t));
         let text_col = lerp_color(base_text, pal.text_muted, press_t * 0.45);
-        let icon_center = egui::pos2(draw_rect.left() + 21.0, draw_rect.center().y);
+        let icon_center = egui::pos2(draw_rect.left() + 20.0, draw_rect.center().y);
         match value {
             ActiveTab::General => draw_gear_icon(ui.painter(), icon_center, 6.5, text_col),
+            ActiveTab::Mode => draw_clock_icon(ui.painter(), icon_center, 6.8, text_col),
             ActiveTab::About => draw_info_icon(ui.painter(), icon_center, 6.8, text_col),
         }
 
@@ -779,10 +883,10 @@ fn sidebar_nav_item(
             text_col,
         );
         let text_pos = egui::pos2(
-            draw_rect.left() + 36.0,
+            draw_rect.left() + 42.0,
             draw_rect.center().y - galley.size().y * 0.5,
         );
-        ui.painter().galley(text_pos, galley, text_col);
+        ui.painter().with_clip_rect(draw_rect).galley(text_pos, galley, text_col);
     }
     (changed, draw_rect, press_t)
 }
@@ -1043,10 +1147,13 @@ fn fluent_language_dropdown(
     current: &mut Language,
     width: f32,
 ) {
+    // Collapsed rail: the button shrinks to an icon square, the flyout keeps a readable width.
+    let icon_only = width < 120.0;
+    let flyout_w = width.max(160.0);
     let popup_id = ui.make_persistent_id("lang_dropdown_popup");
     let is_open = ui.memory(|m| m.is_popup_open(popup_id));
 
-    let desired = egui::vec2(width, 30.0);
+    let desired = egui::vec2(width, if icon_only { NAV_ITEM_H } else { 30.0 });
     let (rect, response) = ui.allocate_exact_size(desired, egui::Sense::click());
     let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
 
@@ -1077,10 +1184,19 @@ fn fluent_language_dropdown(
         let text_col = lerp_color(pal.text_primary, pal.text_muted, press_t * 0.35);
 
         let draw_rect = rect.shrink(press_t * 0.5);
+        let globe_col = lerp_color(pal.text_secondary, pal.text_primary, hov_t);
+        if icon_only {
+            // Same translucent pill as the navigation items.
+            if hov_t > 0.01 || open_t > 0.01 {
+                let a = ((if pal.is_dark { 16.0 } else { 11.0 }) * hov_t.max(open_t)) as u8;
+                let base = if pal.is_dark { 255 } else { 0 };
+                ui.painter().rect_filled(draw_rect, 6.0, egui::Color32::from_rgba_unmultiplied(base, base, base, a));
+            }
+            draw_globe_icon(ui.painter(), draw_rect.center(), 6.5, globe_col);
+        } else {
         ui.painter()
             .rect(draw_rect, 6.0, fill, egui::Stroke::new(1.0_f32, border));
 
-        let globe_col = lerp_color(pal.text_secondary, pal.text_primary, hov_t);
         draw_globe_icon(
             ui.painter(),
             egui::pos2(draw_rect.left() + 17.0, draw_rect.center().y),
@@ -1111,6 +1227,7 @@ fn fluent_language_dropdown(
             .line_segment([p1, p2], egui::Stroke::new(1.5_f32, chev_col));
         ui.painter()
             .line_segment([p2, p3], egui::Stroke::new(1.5_f32, chev_col));
+        }
     }
 
     if is_open {
@@ -1161,7 +1278,7 @@ fn fluent_language_dropdown(
                         color: egui::Color32::from_black_alpha(if pal.is_dark { 110 } else { 36 }),
                     })
                     .show(ui, |ui| {
-                        ui.set_width(width - pad * 2.0);
+                        ui.set_width(flyout_w - pad * 2.0);
                         ui.spacing_mut().item_spacing.y = spacing_y;
 
                         for opt in options {
@@ -1254,8 +1371,11 @@ fn read_clipboard_text() -> Option<String> {
             let hmem = windows::Win32::Foundation::HGLOBAL(handle.0);
             let ptr = GlobalLock(hmem) as *const u16;
             if !ptr.is_null() {
+                // Clipboard data comes from other processes and need not be NUL-terminated:
+                // never scan past the real allocation size.
+                let max_units = (GlobalSize(hmem) / 2).min(256);
                 let mut len = 0usize;
-                while len < 256 && *ptr.add(len) != 0 {
+                while len < max_units && *ptr.add(len) != 0 {
                     len += 1;
                 }
                 let slice = std::slice::from_raw_parts(ptr, len);
@@ -1765,6 +1885,86 @@ fn draw_scale_mode_diagram(
     painter.rect_stroke(rect, 5.0, egui::Stroke::new(1.5_f32, pal.card_border));
 }
 
+// ---------------------------------------------------------------------------
+// Version check & update (background threads; UI only reads the shared state)
+
+#[derive(Clone)]
+enum UpdState {
+    Idle,
+    Checking,
+    UpToDate(ReleaseInfo),
+    Available(ReleaseInfo),
+    Downloading { info: ReleaseInfo, done: usize, total: usize },
+    Installed(Version),
+    Cancelled(ReleaseInfo),
+    Error(String, Option<ReleaseInfo>),
+}
+
+type UpdShared = Arc<Mutex<UpdState>>;
+
+fn upd_get(shared: &UpdShared) -> UpdState {
+    shared.lock().unwrap_or_else(|p| p.into_inner()).clone()
+}
+
+fn upd_set(shared: &UpdShared, st: UpdState) {
+    *shared.lock().unwrap_or_else(|p| p.into_inner()) = st;
+}
+
+fn spawn_update_check(shared: &UpdShared, ctx: &egui::Context) {
+    {
+        let mut st = shared.lock().unwrap_or_else(|p| p.into_inner());
+        if matches!(*st, UpdState::Checking | UpdState::Downloading { .. } | UpdState::Installed(_)) {
+            return;
+        }
+        *st = UpdState::Checking;
+    }
+    let sh = shared.clone();
+    let ctx = ctx.clone();
+    std::thread::spawn(move || {
+        let next = match update::check_latest() {
+            Ok(CheckOutcome::UpToDate(i)) => UpdState::UpToDate(i),
+            Ok(CheckOutcome::Available(i)) => UpdState::Available(i),
+            Err(e) => UpdState::Error(e, None),
+        };
+        upd_set(&sh, next);
+        ctx.request_repaint();
+    });
+}
+
+fn spawn_update_install(shared: &UpdShared, ctx: &egui::Context, info: ReleaseInfo) {
+    let total = info.scr.as_ref().map(|a| a.size as usize).unwrap_or(0);
+    upd_set(shared, UpdState::Downloading { info: info.clone(), done: 0, total });
+    let sh = shared.clone();
+    let ctx = ctx.clone();
+    std::thread::spawn(move || {
+        let mut last = Instant::now();
+        let mut on_progress = |d: usize, t: usize| {
+            if let UpdState::Downloading { done, total, .. } =
+                &mut *sh.lock().unwrap_or_else(|p| p.into_inner())
+            {
+                *done = d;
+                *total = (*total).max(t);
+            }
+            if last.elapsed().as_millis() > 100 {
+                last = Instant::now();
+                ctx.request_repaint();
+            }
+        };
+        let next = match update::download_verified(&info, &mut on_progress) {
+            Ok(staged) => match update::apply(&staged) {
+                Ok(ApplyOutcome::Replaced(_)) => UpdState::Installed(staged.version),
+                Ok(ApplyOutcome::ElevationCancelled) => UpdState::Cancelled(info),
+                Err(e) => UpdState::Error(e, Some(info)),
+            },
+            Err(e) => UpdState::Error(e, Some(info)),
+        };
+        upd_set(&sh, next);
+        ctx.request_repaint();
+    });
+}
+
+const STATUS_WARN: egui::Color32 = egui::Color32::from_rgb(0xE8, 0xA2, 0x3A);
+
 struct SettingsApp {
     cfg: Config,
     tab: ActiveTab,
@@ -1778,13 +1978,139 @@ struct SettingsApp {
     pal: ThemePalette,
     last_theme_check: Instant,
     title_icon: Option<egui::TextureHandle>,
+    /// Sidebar collapsed to an icon rail (hamburger button).
+    sidebar_collapsed: bool,
+    /// Last status message seen and when it appeared (messages expire after a few seconds).
+    status_seen: String,
+    status_since: Instant,
+    upd: UpdShared,
+    /// Idle watcher process present / Windows' own screensaver still active (polled).
+    watcher_running: bool,
+    winsaver: watcher::WinSaverInfo,
 }
 
 impl SettingsApp {
+    fn draw_mode_tab(&mut self, ui: &mut egui::Ui, s: &Strings) {
+        let pal = self.pal;
+
+        // 1) Start mode: Windows-started (wallpaper background) vs idle detection (real transparency)
+        fluent_card(ui, &pal, s.mode_card_title, |ui| {
+            let gap = ui.spacing().item_spacing.x;
+            let w = ((ui.available_width() - gap) / 2.0).max(120.0);
+            ui.horizontal(|ui| {
+                fluent_pill(ui, &pal, &mut self.cfg.idle_watch_enabled, false, s.mode_windows, w);
+                fluent_pill(ui, &pal, &mut self.cfg.idle_watch_enabled, true, s.mode_idle, w);
+            });
+            ui.add_space(4.0);
+            let desc = if self.cfg.idle_watch_enabled { s.mode_idle_desc } else { s.mode_windows_desc };
+            ui.label(egui::RichText::new(desc).size(13.5).color(pal.text_secondary));
+        });
+        ui.add_space(10.0);
+
+        // 2) Idle detection options
+        if self.cfg.idle_watch_enabled {
+            fluent_card(ui, &pal, s.idle_card_title, |ui| {
+                let mut idle_f = self.cfg.idle_minutes as f32;
+                if fluent_slider(ui, &pal, s.idle_minutes_label, &mut idle_f, 1.0..=120.0, s.unit_minutes) {
+                    self.cfg.idle_minutes = idle_f.round().clamp(1.0, 240.0) as u32;
+                }
+                ui.add_space(2.0);
+                toggle_row(ui, &pal, s.lock_on_exit_label, &mut self.cfg.lock_on_exit);
+                ui.label(egui::RichText::new(s.lock_on_exit_note).size(13.0).color(pal.text_secondary));
+                ui.add_space(4.0);
+                let lock_on = self.cfg.lock_on_exit;
+                ui.add_enabled_ui(lock_on, |ui| {
+                    toggle_row(ui, &pal, s.device_lock_label, &mut self.cfg.lock_on_device_change);
+                    ui.label(egui::RichText::new(s.device_lock_note).size(13.0).color(pal.text_secondary));
+                });
+                ui.add_space(6.0);
+                let (txt, col) = if self.watcher_running {
+                    (s.watcher_running, pal.status_ok)
+                } else {
+                    (s.watcher_stopped, pal.text_muted)
+                };
+                status_dot_line(ui, txt, col);
+            });
+            ui.add_space(10.0);
+        }
+
+        // 3) Display
+        fluent_card(ui, &pal, s.display_card_title, |ui| {
+            let mut off_f = self.cfg.display_off_minutes as f32;
+            if fluent_slider(ui, &pal, s.display_off_label, &mut off_f, 0.0..=120.0, s.unit_minutes) {
+                self.cfg.display_off_minutes = off_f.round().clamp(0.0, 240.0) as u32;
+            }
+            ui.label(egui::RichText::new(s.display_off_note).size(13.0).color(pal.text_secondary));
+        });
+        ui.add_space(10.0);
+
+        // 4) Windows' own screen saver: show it and detect conflicts with the chosen mode
+        fluent_card(ui, &pal, s.winsaver_card_title, |ui| {
+            let ws = self.winsaver.clone();
+            let current = match &ws.name {
+                Some(n) if ws.active => s
+                    .winsaver_current
+                    .replace("{name}", n)
+                    .replace("{n}", &ws.timeout_min.to_string()),
+                _ => s.winsaver_none.to_string(),
+            };
+            ui.label(egui::RichText::new(current).color(pal.text_secondary));
+            ui.add_space(2.0);
+            let idle = self.cfg.idle_watch_enabled;
+            let (msg, col) = if idle && ws.active {
+                (s.conflict_idle, STATUS_WARN)
+            } else if !idle && !ws.active {
+                (s.conflict_windows_none, STATUS_WARN)
+            } else {
+                (s.winsaver_ok, pal.status_ok)
+            };
+            status_dot_line(ui, msg, col);
+            if !idle && ws.active {
+                ui.label(egui::RichText::new(s.winsaver_secure_hint).size(13.0).color(pal.text_secondary));
+            }
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                if idle && ws.active && !ws.enforced_by_policy
+                    && fluent_button(ui, &pal, s.btn_disable_winsaver, true, 220.0)
+                {
+                    self.status_msg = match watcher::disable_windows_saver() {
+                        Ok(()) => s.status_winsaver_disabled.to_string(),
+                        Err(e) => format!("{}: {e}", s.status_save_err),
+                    };
+                    self.winsaver = watcher::windows_saver_info();
+                }
+                if fluent_button(ui, &pal, s.btn_open_winsaver, false, 160.0) {
+                    watcher::open_windows_saver_settings();
+                }
+            });
+        });
+    }
+
+    /// Persist config, then apply the watcher / autostart state.
+    fn save_and_apply(&mut self, s: &Strings) -> bool {
+        match self.cfg.save() {
+            Ok(()) => {
+                if let Err(e) = watcher::sync_autostart(&self.cfg) {
+                    self.status_msg = format!("{}: {e}", s.status_autostart_err);
+                    return false;
+                }
+                // Let a running watcher reload now (it no longer polls the file every second).
+                watcher::notify_config_changed();
+                true
+            }
+            Err(e) => {
+                self.status_msg = format!("{}: {e}", s.status_save_err);
+                false
+            }
+        }
+    }
+
     fn draw_general_tab(&mut self, ui: &mut egui::Ui, s: &Strings) {
         let pal = self.pal;
 
+
         fluent_card(ui, &pal, s.card_bg_title, |ui| {
+
             let pill_gap = ui.spacing().item_spacing.x;
             let pill_w = ((ui.available_width() - pill_gap * 3.0) / 4.0).max(96.0);
             ui.horizontal(|ui| {
@@ -1868,6 +2194,7 @@ impl SettingsApp {
         });
 
         ui.add_space(10.0);
+
 
         fluent_card(ui, &pal, s.card_display_title, |ui| {
             labeled_row(ui, &pal, s.fg_color, true, |ui| {
@@ -2113,10 +2440,10 @@ impl SettingsApp {
         ui.add_space(10.0);
         ui.horizontal(|ui| {
             if fluent_button(ui, &pal, s.btn_preview, false, 96.0) {
-                if let Err(e) = self.cfg.save() {
-                    self.status_msg = format!("{}: {e}", s.status_save_err);
-                } else if let Ok(exe) = std::env::current_exe() {
-                    let _ = std::process::Command::new(exe).arg("/s").spawn();
+                if self.save_and_apply(s) {
+                    if let Ok(exe) = std::env::current_exe() {
+                        let _ = std::process::Command::new(exe).arg("/s").spawn();
+                    }
                 }
             }
 
@@ -2124,67 +2451,257 @@ impl SettingsApp {
                 let keep_lang = self.cfg.language;
                 self.cfg = Config::default();
                 self.cfg.language = keep_lang;
+                self.cfg.sidebar_collapsed = self.sidebar_collapsed;
                 self.status_msg = s.status_reset.to_string();
             }
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if fluent_button(ui, &pal, s.btn_save_close, true, 112.0) {
-                    match self.cfg.save() {
-                        Ok(()) => ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close),
-                        Err(e) => self.status_msg = format!("{}: {e}", s.status_save_err),
-                    }
+                if fluent_button(ui, &pal, s.btn_save_close, true, 112.0) && self.save_and_apply(s) {
+                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
                 }
-                if fluent_button(ui, &pal, s.btn_apply, false, 76.0) {
-                    match self.cfg.save() {
-                        Ok(()) => self.status_msg = s.status_saved.to_string(),
-                        Err(e) => self.status_msg = format!("{}: {e}", s.status_save_err),
-                    }
+                if fluent_button(ui, &pal, s.btn_apply, false, 76.0) && self.save_and_apply(s) {
+                    self.status_msg = s.status_saved.to_string();
+                    self.watcher_running = watcher::is_running();
                 }
             });
         });
+    }
 
+    /// Text + colour shown after the version in the title strip: a recent action message
+    /// (e.g. "settings saved") for a few seconds, otherwise the update-check state.
+    fn status_text(&self, s: &Strings) -> (String, egui::Color32) {
+        let pal = self.pal;
         if !self.status_msg.is_empty() {
-            ui.add_space(4.0);
-            ui.label(
-                egui::RichText::new(&self.status_msg)
-                    .small()
-                    .color(pal.status_ok),
-            );
+            let is_err = [s.status_save_err, s.status_autostart_err, s.upd_error]
+                .iter()
+                .any(|p| self.status_msg.starts_with(p));
+            return (self.status_msg.clone(), if is_err { STATUS_WARN } else { pal.status_ok });
+        }
+        match upd_get(&self.upd) {
+            UpdState::Idle | UpdState::UpToDate(_) => (s.sidebar_ready.to_string(), pal.status_ok),
+            UpdState::Checking => (s.sidebar_checking.to_string(), pal.text_muted),
+            UpdState::Available(i) | UpdState::Cancelled(i) => {
+                (format!("{} v{}", s.sidebar_update, i.version), pal.accent_label)
+            }
+            UpdState::Downloading { .. } => (s.upd_downloading.to_string(), pal.accent_label),
+            UpdState::Installed(v) => (format!("v{v} ✓"), pal.status_ok),
+            UpdState::Error(..) => (s.sidebar_offline.to_string(), STATUS_WARN),
         }
     }
 
-    fn draw_about_tab(&self, ui: &mut egui::Ui, s: &Strings) {
+    fn draw_update_card(&mut self, ui: &mut egui::Ui, s: &Strings) {
         let pal = self.pal;
-
-        fluent_card(ui, &pal, "Bad Apple!! rs", |ui| {
+        let ctx = ui.ctx().clone();
+        let st = upd_get(&self.upd);
+        fluent_card(ui, &pal, s.upd_title, |ui| {
+            let latest = match &st {
+                UpdState::UpToDate(i)
+                | UpdState::Available(i)
+                | UpdState::Cancelled(i)
+                | UpdState::Downloading { info: i, .. }
+                | UpdState::Error(_, Some(i)) => format!("v{}", i.version),
+                UpdState::Installed(v) => format!("v{v}"),
+                _ => "—".to_string(),
+            };
             ui.horizontal(|ui| {
+                ui.label(egui::RichText::new(format!("{}:", s.upd_current)).color(pal.text_secondary));
                 ui.label(
                     egui::RichText::new(format!("v{}", env!("CARGO_PKG_VERSION")))
                         .strong()
-                        .color(pal.accent_label),
+                        .color(pal.text_primary),
                 );
-                ui.label(
-                    egui::RichText::new("• Windows 11 Screensaver (.scr)")
-                        .color(pal.text_secondary),
-                );
+                ui.add_space(18.0);
+                ui.label(egui::RichText::new(format!("{}:", s.upd_latest)).color(pal.text_secondary));
+                ui.label(egui::RichText::new(latest).strong().color(pal.accent_label));
             });
+
+            let (msg, col) = match &st {
+                UpdState::Idle => (s.upd_status_idle.to_string(), pal.text_muted),
+                UpdState::Checking => (s.upd_checking.to_string(), pal.text_muted),
+                UpdState::UpToDate(_) => (s.upd_uptodate.to_string(), pal.status_ok),
+                UpdState::Available(_) => (s.upd_available.to_string(), pal.accent_label),
+                UpdState::Downloading { done, total, .. } => (
+                    format!(
+                        "{} ({:.1} / {:.1} MB)",
+                        s.upd_downloading,
+                        *done as f64 / 1048576.0,
+                        *total as f64 / 1048576.0
+                    ),
+                    pal.accent_label,
+                ),
+                UpdState::Installed(_) => (s.upd_done_restart.to_string(), pal.status_ok),
+                UpdState::Cancelled(_) => (s.upd_cancelled.to_string(), STATUS_WARN),
+                UpdState::Error(e, _) => (format!("{}: {e}", s.upd_error), STATUS_WARN),
+            };
+            ui.add_space(2.0);
+            ui.horizontal_wrapped(|ui| {
+                let (r, _) = ui.allocate_exact_size(egui::vec2(10.0, 14.0), egui::Sense::hover());
+                ui.painter().circle_filled(r.center(), 4.0, col);
+                ui.label(egui::RichText::new(msg).color(col));
+            });
+            if let UpdState::Downloading { done, total, .. } = &st {
+                let frac = if *total > 0 { *done as f32 / *total as f32 } else { 0.0 };
+                ui.add(egui::ProgressBar::new(frac.clamp(0.0, 1.0)).desired_height(6.0));
+                ctx.request_repaint_after(std::time::Duration::from_millis(120));
+            }
+            if let UpdState::Available(i) = &st {
+                if !i.notes.trim().is_empty() {
+                    let preview: String = i.notes.lines().take(8).collect::<Vec<_>>().join("\n");
+                    ui.label(egui::RichText::new(preview).small().color(pal.text_muted));
+                }
+            }
+
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                let busy = matches!(st, UpdState::Checking | UpdState::Downloading { .. });
+                if !busy
+                    && !matches!(st, UpdState::Installed(_))
+                    && fluent_button(ui, &pal, s.upd_btn_check, false, 112.0)
+                {
+                    spawn_update_check(&self.upd, &ctx);
+                }
+                let installable = match &st {
+                    UpdState::Available(i) | UpdState::Cancelled(i) => Some(i.clone()),
+                    UpdState::Error(_, Some(i)) if i.version > Version::current() => Some(i.clone()),
+                    _ => None,
+                };
+                if let Some(info) = installable {
+                    if info.is_installable()
+                        && update::signing_configured()
+                        && fluent_button(ui, &pal, s.upd_btn_install, true, 140.0)
+                    {
+                        spawn_update_install(&self.upd, &ctx, info);
+                    }
+                }
+                if matches!(st, UpdState::Installed(_))
+                    && fluent_button(ui, &pal, s.upd_btn_restart, true, 112.0)
+                {
+                    if let Ok(exe) = std::env::current_exe() {
+                        let _ = std::process::Command::new(exe).spawn();
+                    }
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+                let page = match &st {
+                    UpdState::UpToDate(i) | UpdState::Available(i) | UpdState::Cancelled(i) => {
+                        i.html_url.clone()
+                    }
+                    _ => update::logic::releases_page_url(),
+                };
+                if fluent_button(ui, &pal, s.upd_btn_page, false, 128.0) {
+                    update::open_release_page(&page);
+                }
+            });
+            if let UpdState::Available(i) = &st {
+                if !update::signing_configured() {
+                    ui.label(egui::RichText::new(s.upd_unsigned_build).small().color(STATUS_WARN));
+                } else if !i.is_installable() {
+                    ui.label(egui::RichText::new(s.upd_unsigned_release).small().color(STATUS_WARN));
+                }
+            }
+            ui.add_space(4.0);
+            if fluent_checkbox(ui, &pal, &mut self.cfg.auto_check_updates, s.upd_auto) {
+                let _ = self.cfg.save();
+            }
+            ui.label(egui::RichText::new(s.upd_note).small().color(pal.text_muted));
         });
+    }
+
+    fn draw_sbom_card(&self, ui: &mut egui::Ui, s: &Strings) {
+        let pal = self.pal;
+        const ITEMS: [(&str, &str, &str); 8] = [
+            ("windows-rs", "0.58.0", "MIT / Apache-2.0"),
+            ("eframe", "0.29.1", "MIT / Apache-2.0"),
+            ("egui", "0.29.1", "MIT / Apache-2.0"),
+            ("rodio", "0.20.1", "MIT / Apache-2.0"),
+            ("symphonia", "0.5.5", "MPL-2.0"),
+            ("serde / serde_json", "1.0", "MIT / Apache-2.0"),
+            ("rfd", "0.15.4", "MIT"),
+            ("Media Foundation", "System", "Microsoft Corp."),
+        ];
+        egui::Frame::none()
+            .fill(pal.card_bg)
+            .stroke(egui::Stroke::new(1.0_f32, pal.card_border))
+            .rounding(egui::Rounding::same(8.0))
+            .inner_margin(egui::Margin::symmetric(16.0, 12.0))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(egui::RichText::new(s.sbom_title).strong().size(14.0).color(pal.text_primary));
+                    ui.label(egui::RichText::new(s.sbom_sub).small().color(pal.text_muted));
+                });
+                ui.add_space(6.0);
+                // Fixed columns; the role column truncates (hover shows the full text) so the table
+                // can never push the cards wider than the window (it used to cut cards off).
+                let row = |ui: &mut egui::Ui, cells: [(egui::RichText, f32); 3], role: egui::RichText, full: &str, idx: usize| {
+                    let w = ui.available_width();
+                    let (rect, _) = ui.allocate_exact_size(egui::vec2(w, 24.0), egui::Sense::hover());
+                    if idx % 2 == 1 {
+                        ui.painter().rect_filled(rect, 4.0, if pal.is_dark {
+                            egui::Color32::from_rgba_unmultiplied(255, 255, 255, 6)
+                        } else {
+                            egui::Color32::from_rgba_unmultiplied(0, 0, 0, 8)
+                        });
+                    }
+                    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect.shrink2(egui::vec2(6.0, 0.0))).layout(egui::Layout::left_to_right(egui::Align::Center)));
+                    for (txt, cw) in cells {
+                        child.add_sized([cw, 22.0], egui::Label::new(txt).truncate());
+                    }
+                    let rest = child.available_width().max(20.0);
+                    child.add_sized([rest, 22.0], egui::Label::new(role).truncate()).on_hover_text(full);
+                };
+                let total = ui.available_width();
+                let (c1, c2, c3) = (
+                    (total * 0.24).clamp(110.0, 170.0),
+                    (total * 0.10).clamp(54.0, 76.0),
+                    (total * 0.20).clamp(96.0, 140.0),
+                );
+                row(
+                    ui,
+                    [
+                        (egui::RichText::new(s.sbom_component).strong().color(pal.text_secondary), c1),
+                        (egui::RichText::new(s.sbom_version).strong().color(pal.text_secondary), c2),
+                        (egui::RichText::new(s.sbom_license).strong().color(pal.text_secondary), c3),
+                    ],
+                    egui::RichText::new(s.sbom_role).strong().color(pal.text_secondary),
+                    s.sbom_role,
+                    0,
+                );
+                for (i, ((name, ver, lic), role)) in ITEMS.iter().zip(s.sbom_roles.iter()).enumerate() {
+                    row(
+                        ui,
+                        [
+                            (egui::RichText::new(*name).strong().color(pal.accent_label), c1),
+                            (egui::RichText::new(*ver).color(pal.text_muted), c2),
+                            (egui::RichText::new(*lic).color(STATUS_WARN), c3),
+                        ],
+                        egui::RichText::new(*role).color(pal.text_secondary),
+                        role,
+                        i + 1,
+                    );
+                }
+            });
+    }
+
+    fn draw_about_tab(&mut self, ui: &mut egui::Ui, s: &Strings) {
+        let pal = self.pal;
+
+        // Card 1 (CBXShell-RS layout): product name + license line + summary
+        fluent_card(
+            ui,
+            &pal,
+            &format!("Bad Apple!! rs {} (BadAppleScreenSaver-rs)", env!("CARGO_PKG_VERSION")),
+            |ui| {
+                ui.label(egui::RichText::new(s.about_license_line).small().color(pal.text_muted));
+                ui.add_space(4.0);
+                ui.label(egui::RichText::new(s.about_summary).color(pal.text_secondary));
+            },
+        );
 
         ui.add_space(10.0);
-
-        fluent_card(ui, &pal, s.about_arch_title, |ui| {
-            ui.label(egui::RichText::new(s.about_arch_1).color(pal.text_secondary));
-            ui.label(egui::RichText::new(s.about_arch_2).color(pal.text_secondary));
-            ui.label(egui::RichText::new(s.about_arch_3).color(pal.text_secondary));
-        });
+        self.draw_update_card(ui, s);
 
         ui.add_space(10.0);
-
-        fluent_card(ui, &pal, s.about_feat_title, |ui| {
-            ui.label(egui::RichText::new(s.about_feat_1).color(pal.text_secondary));
-            ui.label(egui::RichText::new(s.about_feat_2).color(pal.text_secondary));
-            ui.label(egui::RichText::new(s.about_feat_3).color(pal.text_secondary));
-        });
+        self.draw_sbom_card(ui, s);
 
         ui.add_space(10.0);
 
@@ -2240,6 +2757,7 @@ impl SettingsApp {
         }
         let heading = match tab {
             ActiveTab::General => s.nav_settings,
+            ActiveTab::Mode => s.nav_mode,
             ActiveTab::About => s.nav_about,
         };
         ui.horizontal(|ui| {
@@ -2249,42 +2767,53 @@ impl SettingsApp {
                 ActiveTab::General => {
                     draw_gear_icon(ui.painter(), icon_rect.center(), 8.5, pal.text_primary);
                 }
+                ActiveTab::Mode => {
+                    draw_clock_icon(ui.painter(), icon_rect.center(), 9.0, pal.text_primary);
+                }
                 ActiveTab::About => {
                     draw_info_icon(ui.painter(), icon_rect.center(), 9.0, pal.text_primary);
                 }
             }
+            // CBXShell-RS: page title 18 pt semibold (~24 px)
             ui.label(
                 egui::RichText::new(heading)
                     .strong()
-                    .size(19.0)
+                    .size(23.0)
                     .color(pal.text_primary),
             );
         });
-        ui.add_space(10.0);
+        ui.add_space(16.0);
 
-        let reserve_bottom = if tab == ActiveTab::General {
-            if self.status_msg.is_empty() { 44.0 } else { 66.0 }
-        } else {
-            0.0
-        };
+        let has_actions = tab != ActiveTab::About;
+        let reserve_bottom = if has_actions { 48.0 } else { 0.0 };
         let scroll_h = (ui.available_height() - reserve_bottom).max(160.0);
         egui::ScrollArea::vertical()
             .id_salt(match tab {
                 ActiveTab::General => "scroll_general",
+                ActiveTab::Mode => "scroll_mode",
                 ActiveTab::About => "scroll_about",
             })
             .max_height(scroll_h)
             .show(ui, |ui| match tab {
                 ActiveTab::General => self.draw_general_tab(ui, s),
+                ActiveTab::Mode => self.draw_mode_tab(ui, s),
                 ActiveTab::About => self.draw_about_tab(ui, s),
             });
 
-        if tab == ActiveTab::General {
+        if has_actions {
             self.draw_bottom_actions(ui, s);
         }
     }
 
-    fn draw_titlebar(&mut self, ctx: &egui::Context, pal: &ThemePalette) {
+    /// CBXShell-RS layout: a 48 px title strip across the whole window with the app name at
+    /// x = 20 (vertically centred, never moves) and the caption buttons on the right.
+    /// Returns true when the "version • status" text was clicked (opens About).
+    fn draw_titlebar(
+        &mut self,
+        ctx: &egui::Context,
+        pal: &ThemePalette,
+        status: (String, egui::Color32),
+    ) -> bool {
         if self.title_icon.is_none() {
             let img = egui::ColorImage::from_rgba_unmultiplied([64, 64], ICON_RGBA_64);
             self.title_icon =
@@ -2292,8 +2821,9 @@ impl SettingsApp {
         }
 
         let is_max = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+        let mut status_clicked = false;
         egui::TopBottomPanel::top("custom_titlebar")
-            .exact_height(32.0)
+            .exact_height(TITLEBAR_H)
             .show_separator_line(false)
             .frame(
                 egui::Frame::none()
@@ -2320,38 +2850,48 @@ impl SettingsApp {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!is_max));
                 }
 
-                // App icon + title on left (no divider line so titlebar & sidebar are seamless)
-                if let Some(tex) = &self.title_icon {
-                    let icon_rect = egui::Rect::from_center_size(
-                        egui::pos2(full_rect.left() + 20.0, full_rect.center().y),
-                        egui::vec2(16.0, 16.0),
-                    );
-                    ui.painter().image(
-                        tex.id(),
-                        icon_rect,
-                        egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
-                        egui::Color32::WHITE,
-                    );
-                }
-                let title_galley = ui.painter().layout_no_wrap(
+                let title = ui.painter().layout_no_wrap(
                     "Bad Apple!! rs".to_string(),
-                    egui::FontId::proportional(12.5),
-                    pal.text_secondary,
+                    egui::FontId::proportional(18.5),
+                    pal.text_primary,
                 );
+                let title_w = title.size().x;
                 ui.painter().galley(
-                    egui::pos2(
-                        full_rect.left() + 34.0,
-                        full_rect.center().y - title_galley.size().y * 0.5,
-                    ),
-                    title_galley,
-                    pal.text_secondary,
+                    egui::pos2(full_rect.left() + 20.0, full_rect.center().y - title.size().y * 0.5),
+                    title,
+                    pal.text_primary,
                 );
+
+                // "version • ● status" right after the title, same row, vertically centred.
+                let (st_text, st_col) = status;
+                let font = egui::FontId::proportional(12.5);
+                let ver = format!("{}  •  ", env!("CARGO_PKG_VERSION"));
+                let ver_w = ui.painter().layout_no_wrap(ver.clone(), font.clone(), st_col).size().x;
+                let x0 = full_rect.left() + 20.0 + title_w + 14.0;
+                let max_x = full_rect.right() - btn_w * 3.0 - 12.0;
+                let galley = ui.painter().layout_no_wrap(format!("{ver}    {st_text}"), font, st_col);
+                let st_rect = egui::Rect::from_min_size(
+                    egui::pos2(x0, full_rect.center().y - galley.size().y * 0.5),
+                    egui::vec2(galley.size().x.min((max_x - x0).max(0.0)), galley.size().y),
+                );
+                let clip = egui::Rect::from_min_max(full_rect.min, egui::pos2(max_x, full_rect.bottom()));
+                ui.painter().with_clip_rect(clip).galley(st_rect.min, galley, st_col);
+                ui.painter().with_clip_rect(clip).circle_filled(
+                    egui::pos2(x0 + ver_w + 5.0, st_rect.center().y),
+                    4.5,
+                    st_col,
+                );
+                let st_resp = ui
+                    .interact(st_rect, ui.make_persistent_id("titlebar_status"), egui::Sense::click())
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .on_hover_text(&st_text);
+                status_clicked = st_resp.clicked();
 
                 // Caption buttons on right: Minimize, Maximize/Restore, Close
                 let draw_cap_btn = |ui: &mut egui::Ui, idx: usize, is_close: bool| -> egui::Response {
                     let r = egui::Rect::from_min_size(
                         egui::pos2(full_rect.right() - btn_w * ((3 - idx) as f32), full_rect.top()),
-                        egui::vec2(btn_w, full_rect.height()),
+                        egui::vec2(btn_w, 32.0),
                     );
                     let resp = ui.interact(
                         r,
@@ -2434,6 +2974,7 @@ impl SettingsApp {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 }
             });
+        status_clicked
     }
 }
 
@@ -2457,6 +2998,8 @@ impl eframe::App for SettingsApp {
 
         if self.last_theme_check.elapsed().as_secs_f32() >= 0.8 {
             self.last_theme_check = Instant::now();
+            self.watcher_running = watcher::is_running();
+            self.winsaver = watcher::windows_saver_info();
             let (is_dark, accent) = query_system_theme();
             if is_dark != self.pal.is_dark || accent != self.pal.accent_base {
                 self.pal = ThemePalette::from_system(is_dark, accent);
@@ -2498,31 +3041,66 @@ impl eframe::App for SettingsApp {
             }
         }
 
-        self.draw_titlebar(ctx, &pal);
+        // Transient status messages (saved, disabled, ...) are shown after the version in the
+        // top-left and expire after a few seconds.
+        if self.status_msg != self.status_seen {
+            self.status_seen = self.status_msg.clone();
+            self.status_since = Instant::now();
+        }
+        if !self.status_msg.is_empty() {
+            if self.status_since.elapsed().as_secs_f32() > 8.0 {
+                self.status_msg.clear();
+                self.status_seen.clear();
+            } else {
+                ctx.request_repaint_after(std::time::Duration::from_millis(500));
+            }
+        }
+
+        // Title strip first so it spans the full width; the rail sits below it (CBXShell-RS).
+        let status = self.status_text(s);
+        if self.draw_titlebar(ctx, &pal, status) && self.tab != ActiveTab::About {
+            self.nav_prev_tab = self.tab;
+            self.content_prev_tab = self.tab;
+            self.tab = ActiveTab::About;
+            self.nav_switch_time = Some(Instant::now());
+            self.content_switch_time = Some(Instant::now());
+        }
+
+        let target_w = if self.sidebar_collapsed { SIDEBAR_COLLAPSED_W } else { SIDEBAR_W };
+        let side_w = ctx.animate_value_with_time(egui::Id::new("sidebar_w"), target_w, 0.20);
+        // 0 = expanded .. 1 = collapsed; text fades out early like CBX (anim < 0.35).
+        let collapse_t = ((SIDEBAR_W - side_w) / (SIDEBAR_W - SIDEBAR_COLLAPSED_W)).clamp(0.0, 1.0);
+        let compact = collapse_t > 0.35;
 
         egui::SidePanel::left("sidebar")
             .resizable(false)
-            .exact_width(196.0)
+            .exact_width(side_w)
             .show_separator_line(false)
             .frame(
                 egui::Frame::none()
                     .fill(pal.sidebar_bg)
-                    .inner_margin(egui::Margin::symmetric(12.0, 10.0)),
+                    .inner_margin(egui::Margin { left: RAIL_MARGIN, right: RAIL_MARGIN, top: 2.0, bottom: 16.0 }),
             )
             .show(ctx, |ui| {
-                ui.label(
-                    egui::RichText::new("Bad Apple!! rs")
-                        .strong()
-                        .size(17.0)
-                        .color(pal.text_primary),
-                );
-                ui.add_space(14.0);
+                ui.spacing_mut().item_spacing.y = NAV_ITEM_GAP;
+                // Row 1: hamburger (40x36); version • status lives in the title strip.
+                if hamburger_button(ui, &pal).clicked() {
+                    self.sidebar_collapsed = !self.sidebar_collapsed;
+                    // Remember for next time; keep the in-memory config in step so a later
+                    // Apply / Save does not overwrite it.
+                    self.cfg.sidebar_collapsed = self.sidebar_collapsed;
+                    let _ = Config::save_sidebar_collapsed(self.sidebar_collapsed);
+                }
+                ui.add_space(10.0 - NAV_ITEM_GAP);
 
                 let prev_tab_before = self.tab;
+                let lbl = |t: &'static str| if compact { "" } else { t };
                 let (_, rect_gen, prs_gen) =
-                    sidebar_nav_item(ui, &pal, &mut self.tab, ActiveTab::General, s.nav_settings);
+                    sidebar_nav_item(ui, &pal, &mut self.tab, ActiveTab::General, lbl(s.nav_settings));
+                let (_, rect_mode, prs_mode) =
+                    sidebar_nav_item(ui, &pal, &mut self.tab, ActiveTab::Mode, lbl(s.nav_mode));
                 let (_, rect_abt, prs_abt) =
-                    sidebar_nav_item(ui, &pal, &mut self.tab, ActiveTab::About, s.nav_about);
+                    sidebar_nav_item(ui, &pal, &mut self.tab, ActiveTab::About, lbl(s.nav_about));
 
                 if self.tab != prev_tab_before {
                     self.nav_prev_tab = prev_tab_before;
@@ -2533,11 +3111,13 @@ impl eframe::App for SettingsApp {
 
                 let y_for = |t: ActiveTab| match t {
                     ActiveTab::General => rect_gen.center().y,
+                    ActiveTab::Mode => rect_mode.center().y,
                     ActiveTab::About => rect_abt.center().y,
                 };
                 let y_to = y_for(self.tab);
                 let active_prs = match self.tab {
                     ActiveTab::General => prs_gen,
+                    ActiveTab::Mode => prs_mode,
                     ActiveTab::About => prs_abt,
                 };
 
@@ -2576,8 +3156,8 @@ impl eframe::App for SettingsApp {
                 let pill_col = lerp_color(pal.accent_base, pal.accent_pressed, active_prs);
                 ui.painter().rect_filled(pill_rect, 1.5, pill_col);
 
-                ui.with_layout(egui::Layout::bottom_up(egui::Align::Center), |ui| {
-                    let btn_w = ui.available_width();
+                ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
+                    let btn_w = if compact { 40.0 } else { ui.available_width() };
                     fluent_language_dropdown(ui, &pal, &mut self.cfg.language, btn_w);
                 });
             });
@@ -2610,7 +3190,11 @@ impl eframe::App for SettingsApp {
                     egui::Stroke::new(1.0_f32, pal.card_border),
                 );
 
-                let content_rect = outer_rect.shrink2(egui::vec2(18.0, 16.0));
+                // CBXShell-RS spacing: page title ~42 px below the panel top, 24 px side padding.
+                let content_rect = egui::Rect::from_min_max(
+                    outer_rect.min + egui::vec2(24.0, 26.0),
+                    outer_rect.max - egui::vec2(24.0, 22.0),
+                );
                 ui.allocate_new_ui(egui::UiBuilder::new().max_rect(content_rect), |ui| {
                     let panel_rect = ui.max_rect();
                     ui.set_clip_rect(panel_rect);

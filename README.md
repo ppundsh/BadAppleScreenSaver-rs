@@ -16,7 +16,7 @@
 
 - **從舊版 32-bit `.NET Framework` 全面重構為原生 64-bit Rust**：
   - 舊版 `BadApple!!.scr`（.NET 4.0 WinForms `UpdateLayeredWindow` + 176 MB 資源 DLL）與 `BadApple.scr`（.NET 2.0/3.0 WPF）在 Windows 11 上有高 DPI 錯位、依賴舊版執行環境與透明區域缺乏模糊等問題。
-  - 新版以純 Rust 開發，產出單一獨立執行檔 `BadAppleScreenSaver.scr`，無須安裝任何 `.NET` 或外部解碼器 DLL。
+  - 新版以純 Rust 開發，產出單一獨立執行檔 `BadAppleScreenSaver-rs.scr`，無須安裝任何 `.NET` 或外部解碼器 DLL。
 - **Windows Media Foundation 硬體解碼**：
   - 採用 `IMFSourceReader`（`MFVideoFormat_NV12`）直接硬體解碼 H.264 MP4 亮度平面作為剪影遮罩，並支援任意解析度（1080p / 2K / 4K）與 TV-range（`16–235`）抗鋸齒擴展。
 - **Windows 11 原生螢幕保護程式協定與高 DPI**：
@@ -28,12 +28,15 @@
 
 - **透明與背景風格**：
   - **模糊桌面**：啟動時擷取各螢幕桌面，經下採樣 + 3-pass 高斯近似盒狀模糊與雙線性上採樣產生背景，並支援暗化程度調整。
-  - **液態玻璃（Liquid Glass）**：剪影本體維持純淨銳利，依東方角色剪影生成 3D 立體高度場法線，對周圍模糊桌面產生動態折射與波動效果。
+  - **液態玻璃（Liquid Glass）**：剪影本體維持純淨銳利，依東方角色剪影生成平滑 3D 高度場，以雙線性內插的連續折射位移、輕微色散與方向性邊緣高光折射周圍模糊桌面（v1.2.0 修正舊版方格狀毛玻璃瑕疵）。
   - **清晰桌面 / 純色背景**：保留透明直透與純色背景模式。
 - **抗閃爍左右動態填滿（預設開啟）**：
   - 透過 16 幀未來幀預讀與超過 1/2 畫面亮度遲滯追蹤，分別控制左右兩側外圍區域跟隨主畫面轉場，徹底消除閃爍。
 - **16:9 / 4:3 雙對齊版本與抗鋸齒縮放**：
   - 內建已對齊時間軸與畫質的 **16:9（AI 延伸滿版 · 1920×1080）** 與 **4:3（高畫質裁切 · 1440×1080）** 雙版本 MP4 及同步音軌，並支援雙線性銳化縮放、多螢幕同步輸出與自訂外部 `.mp4` 影片／`.mp3`、`.wav`、`.ogg` 音訊。
+
+- **版本檢測與自動更新（v1.2.0）**：
+  - 側欄顯示 `版本 • ● 狀態`（與 CBXShell-RS 一致），「關於」頁可檢查更新、下載並安裝。更新僅自 GitHub Releases 以 HTTPS 取得，且必須通過內建公鑰的 **minisign 簽章**驗證與 SHA-256 比對才會取代；螢幕保護模式 (`/s`、`/p`) 永不連線。安全設計詳見 [docs/security.zh-TW.md](docs/security.zh-TW.md)。
 
 ---
 
@@ -50,25 +53,66 @@
 
 ## 建置與安裝
 
-### 建置
+### 本地建置
 ```powershell
-cargo test
-cargo build --release
-New-Item -ItemType Directory -Force -Path dist | Out-Null
-Copy-Item -Force target\release\BadAppleScreenSaver-rs.exe dist\BadAppleScreenSaver-rs.scr
+.\scripts\build.ps1                    # 測試 + 建置 → dist\BadAppleScreenSaver-rs.scr
+.\scripts\build.ps1 -Sign              # 另產生 zip、更新清單並以私鑰簽章（需先完成「發行者設定」）
+.\scripts\adversarial-check.ps1        # 對抗性 / 強化檢查
 ```
+
+| 檔案 | 說明 |
+| --- | --- |
+| `target\release\BadAppleScreenSaver-rs.exe` | cargo 原始輸出 |
+| `dist\BadAppleScreenSaver-rs.scr` | 螢幕保護程式本體（即上面的 exe 改名） |
+| `dist\uninstall.bat` | 移除工具 |
+| `dist\BadAppleScreenSaver-rs-win64.zip`、`dist\SHA256SUMS.txt` | `-Package` / `-Sign` 時產生 |
+| `dist\BadAppleScreenSaver-rs.update.json`（`.sig`） | 更新清單（及 `-Sign` 時的 minisign 簽章） |
 
 ### 使用與安裝
 - **開啟設定**：雙擊 `dist\BadAppleScreenSaver-rs.scr`，或在檔案上按右鍵選擇「設定」。
 - **立即執行螢幕保護程式**：`dist\BadAppleScreenSaver-rs.scr /s`。
 - **安裝至 Windows 11**：在 `BadAppleScreenSaver-rs.scr` 按右鍵選擇「安裝」，或將檔案複製到 `C:\Windows\System32\` 後於 Windows「變更螢幕保護程式」設定中選取。
 
+### 系統觸發時沒有透明效果？
+從 Windows 8 起，由 Windows 自動啟動的螢幕保護程式會在獨立的畫面執行，任何程式都擷取不到你的桌面（內建的「泡泡」也一樣；與「繼續執行後，顯示登入畫面」有沒有勾無關），所以會自動改用**模糊桌布**當背景，「預覽測試」則不受影響。要在自動啟動時也有真正的透明效果，請在設定的「**啟動模式**」分頁選擇「**閒置偵測**」：
+- 由本程式在登入後常駐於系統匣，閒置達設定分鐘數時在一般桌面啟動（播放影片、全螢幕程式、簡報時不啟動）。
+- 系統匣圖示右鍵：**進入保護**／**設定**／**退出**（只結束這次登入的監看）。
+- 可選「結束後鎖定電腦」（預設開啟）與「啟動後關閉螢幕」。鎖定模式下所有按鍵都會被攔截；插入鍵盤、滑鼠等輸入裝置會立即鎖定，插入其他 USB 或外接裝置也會鎖定（可關閉）。公用或公司管理的電腦，建議改用「Windows 啟動」並勾選 Windows 的「繼續執行後，顯示登入畫面」。
+- 「啟動模式」分頁會偵測與 Windows 螢幕保護程式的衝突，並提供「停用 Windows 螢幕保護程式」與「開啟 Windows 設定」按鈕。安全性取捨見 [docs/security.zh-TW.md](docs/security.zh-TW.md)。
+
 ### 移除方式
-- **自動移除（建議）**：執行 `dist\uninstall.bat`（會自動請求系統管理員權限、停止執行中程式、刪除 `System32` / `SysWOW64` 內的 `BadAppleScreenSaver-rs.scr`、清除登錄檔 `SCRNSAVE.EXE` 與 `%APPDATA%\BadAppleScreenSaver` 設定檔）。
+- **自動移除（建議）**：執行 `dist\uninstall.bat`（會自動請求系統管理員權限、停止執行中程式、刪除 `System32` / `SysWOW64` 內的 `BadAppleScreenSaver-rs.scr`、清除登錄檔 `SCRNSAVE.EXE` 、`%APPDATA%\BadAppleScreenSaver-rs` 設定檔與 `%LOCALAPPDATA%\BadAppleScreenSaver-rs` 影片快取／暫存更新）。
 - **手動移除**：
   1. 在 Windows「變更螢幕保護程式」中將螢幕保護裝置切回「(無)」。
   2. 刪除 `C:\Windows\System32\BadAppleScreenSaver-rs.scr`。
-  3. 刪除設定資料夾 `%APPDATA%\BadAppleScreenSaver`。
+  3. 刪除設定資料夾 `%APPDATA%\BadAppleScreenSaver-rs` 與影片快取 `%LOCALAPPDATA%\BadAppleScreenSaver-rs`。
+
+---
+
+## 發行者設定（一次性）
+
+自動更新以 **minisign** 簽章驗證：公鑰編譯進程式，私鑰只存在 GitHub 受保護的 `release` Environment。
+
+1. **產生 minisign 金鑰**（建議設定密碼）：
+
+   ```powershell
+   npx @tauri-apps/cli@2 signer generate -w "$HOME\.tauri\badapple.key"
+   ```
+
+   會產生 `badapple.key`（私鑰）與 `badapple.key.pub`（公鑰）。
+
+2. 把 `badapple.key.pub` 的內容貼到 `assets/updater.pub`（檔案開頭的 `#` 說明行可保留），並提交。**私鑰不可提交**（`.gitignore` 已排除 `*.key`），請另外離線備份私鑰與密碼——遺失後已安裝的使用者將無法再自動更新。
+3. **GitHub Secrets**：在 **Settings › Environments** 建立名為 `release` 的 Environment，勾選 **Required reviewers**（你自己），「Deployment branches and tags」選 *Selected* 並只加入標籤規則 `v*`，再加入 Environment secrets：
+   - `BA_UPDATER_KEY`：私鑰檔案 `badapple.key` 的**內容**
+   - `BA_UPDATER_KEY_PASSWORD`：私鑰密碼（沒有就留空字串）
+4. 建議在 **Settings › Rules › Rulesets** 對 `refs/tags/v*` 限制只有管理員能建立或刪除標籤，並對預設分支禁止 force push。
+
+### 發行新版本
+1. 修改 `Cargo.toml` 的 `version`，執行一次 `cargo build` 讓 `Cargo.lock` 同步，提交。
+2. `git tag vX.Y.Z` → `git push origin main --tags`。
+3. GitHub Actions：`build`（測試、建置、對抗性檢查、產生未簽章清單）→ `sign`（等待你在 Actions 頁面按 **Approve**，於 `release` Environment 以私鑰簽章）→ `publish`（用執行檔內嵌公鑰自我驗證簽章後才建立 Release）。
+
+> 公鑰一旦隨版本發佈就不要直接更換：舊版只認得舊公鑰。必須更換時，把新公鑰**加在** `assets/updater.pub` 的下一行（可同時信任多把），先以舊金鑰發行這個過渡版本，之後再改用新私鑰簽章並移除舊公鑰。
 
 ---
 

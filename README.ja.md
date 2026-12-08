@@ -16,7 +16,7 @@
 
 - **旧来の 32-bit `.NET Framework` からネイティブ 64-bit Rust へ全面刷新**：
   - 旧版 `BadApple!!.scr`（.NET 4.0 WinForms `UpdateLayeredWindow` + 176 MB リソース DLL）および `BadApple.scr`（.NET 2.0/3.0 WPF）は、Windows 11 における高 DPI ズレ、旧ランタイム依存、透過領域のぼかし非対応などの課題がありました。
-  - 純粋な Rust で開発し、`.NET` や外部コーデック DLL を一切必要としない単一実行ファイル `BadAppleScreenSaver.scr` を生成します。
+  - 純粋な Rust で開発し、`.NET` や外部コーデック DLL を一切必要としない単一実行ファイル `BadAppleScreenSaver-rs.scr` を生成します。
 - **Windows Media Foundation ハードウェアデコード**：
   - `IMFSourceReader`（`MFVideoFormat_NV12`）を用いて H.264 MP4 の輝度プレーンを直接ハードウェアデコードし、任意の解像度（1080p / 2K / 4K）および TV-range（`16–235`）アンチエイリアス拡張に対応しています。
 - **Windows 11 標準スクリーンセーバープロトコル・高 DPI 対応**：
@@ -52,8 +52,9 @@
 
 ### ビルド
 ```powershell
-cargo test
-cargo build --release
+cargo test --locked
+cargo build --release --locked
+.\scripts\adversarial-check.ps1   # adversarial / hardening gate
 New-Item -ItemType Directory -Force -Path dist | Out-Null
 Copy-Item -Force target\release\BadAppleScreenSaver-rs.exe dist\BadAppleScreenSaver-rs.scr
 ```
@@ -64,11 +65,28 @@ Copy-Item -Force target\release\BadAppleScreenSaver-rs.exe dist\BadAppleScreenSa
 - **Windows 11 へのインストール**：`BadAppleScreenSaver-rs.scr` を右クリックして「インストール」を選択するか、`C:\Windows\System32\` にコピーして Windows の「スクリーンセーバーの変更」から選択してください。
 
 ### アンインストール方法
-- **自動削除（推奨）**：`dist\uninstall.bat` を実行してください（管理者権限を取得し、実行中のプロセス終了、`System32` / `SysWOW64` 内の `BadAppleScreenSaver-rs.scr` 削除、レジストリ `SCRNSAVE.EXE` の解除、`%APPDATA%\BadAppleScreenSaver` の削除を行います）。
+- **自動削除（推奨）**：`dist\uninstall.bat` を実行してください（管理者権限を取得し、実行中のプロセス終了、`System32` / `SysWOW64` 内の `BadAppleScreenSaver-rs.scr` 削除、レジストリ `SCRNSAVE.EXE` の解除、`%APPDATA%\BadAppleScreenSaver-rs` と `%LOCALAPPDATA%\BadAppleScreenSaver-rs`（動画キャッシュ・更新の一時ファイル）の削除を行います）。
 - **手動削除**：
   1. Windows の「スクリーンセーバーの変更」で `(なし)` に切り替えます。
   2. `C:\Windows\System32\BadAppleScreenSaver-rs.scr` を削除します。
-  3. `%APPDATA%\BadAppleScreenSaver` フォルダを削除します。
+  3. `%APPDATA%\BadAppleScreenSaver-rs` と動画キャッシュ `%LOCALAPPDATA%\BadAppleScreenSaver-rs` を削除します。
+
+---
+
+### システム起動時に透明にならない場合
+Windows 8 以降、Windows が自動起動したスクリーンセーバーは別の画面で実行され、どのアプリもデスクトップをキャプチャできません（標準の「バブル」も同様。「再開時にログオン画面に戻る」の設定とは無関係）。そのため**ぼかした壁紙**を背景に使います（「プレビュー」には影響しません）。本当の透明効果が必要な場合は、設定の「**起動モード**」ページで「**アイドル検出**」を選んでください。サインイン後に通知領域に常駐し、通常のデスクトップ上で自分で起動します（動画再生中・全画面アプリ・プレゼンテーション中は起動しません）。右クリックで「保護を開始／設定／終了」、終了時の自動ロックと N 分後の画面オフも設定できます。「起動モード」ページは Windows のスクリーンセーバーとの競合を検出し、無効化ボタンと Windows 設定を開くボタンを表示します。共有 PC や会社管理の PC では、Windows モードで「再開時にログオン画面に戻る」を使ってください。
+
+## 発行者設定（初回のみ）とリリース
+
+更新は **minisign** 署名で検証します。公開鍵は `assets/updater.pub` からビルドに組み込まれ、秘密鍵は保護された GitHub `release` Environment にのみ保存します。
+
+1. `npx @tauri-apps/cli@2 signer generate -w "$HOME\.tauri\badapple.key"`（パスワード設定推奨）。
+2. `badapple.key.pub` の内容を `assets/updater.pub` に貼り付けてコミット。**秘密鍵はコミットしない**でください（オフラインでバックアップ）。
+3. **Settings › Environments** で `release` を作成し、**Required reviewers** を有効化、デプロイ対象をタグ `v*` に限定、シークレット `BA_UPDATER_KEY`（`badapple.key` の内容）と `BA_UPDATER_KEY_PASSWORD`（なければ空文字）を追加。
+4. 推奨：`refs/tags/v*` を管理者のみに制限する Ruleset、既定ブランチの force push 禁止。
+5. リリース：`Cargo.toml` の `version` を更新してコミット → `git tag vX.Y.Z` → `git push origin main --tags` → Actions で `sign` ジョブを承認。
+
+ローカルビルドの出力：`dist\BadAppleScreenSaver-rs.scr`（`.\scripts\build.ps1`、`-Sign` で署名付き更新マニフェストも生成）。公開済みの公開鍵は直接置き換えず、新しい鍵を `assets/updater.pub` に追記した版を旧鍵で署名して配布してから切り替えてください。
 
 ---
 

@@ -16,7 +16,7 @@ A native 64-bit Rust **Bad Apple!! rs** screensaver (`.scr`) for **Windows 11**,
 
 - **Rewritten from Legacy 32-bit `.NET Framework` to Native 64-bit Rust**:
   - The legacy `BadApple!!.scr` (.NET 4.0 WinForms `UpdateLayeredWindow` + 176 MB resource DLL) and `BadApple.scr` (.NET 2.0/3.0 WPF) suffered from high-DPI misalignment on Windows 11, legacy runtime dependencies, and lack of background blur in transparent regions.
-  - Built in pure Rust as a single standalone `BadAppleScreenSaver.scr` executable with no `.NET` or external codec DLLs required.
+  - Built in pure Rust as a single standalone `BadAppleScreenSaver-rs.scr` executable with no `.NET` or external codec DLLs required.
 - **Windows Media Foundation Hardware Decoding**:
   - Uses `IMFSourceReader` (`MFVideoFormat_NV12`) to hardware-decode H.264 MP4 luminance planes directly into silhouette masks, supporting arbitrary resolutions (1080p / 2K / 4K) and TV-range (`16–235`) anti-aliased expansion.
 - **Native Windows 11 Screensaver Protocol & High DPI**:
@@ -52,8 +52,9 @@ A native 64-bit Rust **Bad Apple!! rs** screensaver (`.scr`) for **Windows 11**,
 
 ### Build
 ```powershell
-cargo test
-cargo build --release
+cargo test --locked
+cargo build --release --locked
+.\scripts\adversarial-check.ps1   # adversarial / hardening gate
 New-Item -ItemType Directory -Force -Path dist | Out-Null
 Copy-Item -Force target\release\BadAppleScreenSaver-rs.exe dist\BadAppleScreenSaver-rs.scr
 ```
@@ -64,11 +65,28 @@ Copy-Item -Force target\release\BadAppleScreenSaver-rs.exe dist\BadAppleScreenSa
 - **Install on Windows 11**: Right-click `BadAppleScreenSaver-rs.scr` and choose **Install**, or copy it to `C:\Windows\System32\` and select it in Windows **Change screen saver**.
 
 ### Uninstall
-- **Automatic (Recommended)**: Run `dist\uninstall.bat` (requests Administrator privileges, stops running processes, deletes `BadAppleScreenSaver-rs.scr` from `System32` / `SysWOW64`, clears `SCRNSAVE.EXE` in Registry, and removes `%APPDATA%\BadAppleScreenSaver`).
+- **Automatic (Recommended)**: Run `dist\uninstall.bat` (requests Administrator privileges, stops running processes, deletes `BadAppleScreenSaver-rs.scr` from `System32` / `SysWOW64`, clears `SCRNSAVE.EXE` in Registry, and removes `%APPDATA%\BadAppleScreenSaver-rs` plus the `%LOCALAPPDATA%\BadAppleScreenSaver-rs` video cache / staged updates).
 - **Manual**:
   1. In Windows **Change screen saver**, switch the screen saver back to `(None)`.
   2. Delete `C:\Windows\System32\BadAppleScreenSaver-rs.scr`.
-  3. Delete `%APPDATA%\BadAppleScreenSaver`.
+  3. Delete `%APPDATA%\BadAppleScreenSaver-rs` and the video cache `%LOCALAPPDATA%\BadAppleScreenSaver-rs`.
+
+---
+
+### No transparency when Windows starts the screensaver?
+Since Windows 8, a screensaver started by Windows runs on a separate screen where no program can capture your desktop (Microsoft's Bubbles included; it does not matter whether "On resume, display logon screen" is checked), so the **blurred wallpaper** is used instead; the Preview button is not affected. For real transparency, choose **Idle detection** on the **Start mode** page in Settings: the app stays in the tray after sign-in, starts the screensaver itself on your normal desktop (not during video playback, full-screen apps or presentations), offers **Enter protection / Settings / Exit** on right-click, and can lock the PC when the screensaver ends and turn the display off after N minutes. The Start mode page detects conflicts with the Windows screen saver and offers "Disable Windows screen saver" / "Open Windows settings". On shared or company-managed PCs, prefer the Windows mode with "On resume, display logon screen".
+
+## Publisher setup (one-time) & releasing
+
+Updates are verified with a **minisign** signature: the public key is compiled in from `assets/updater.pub`, the private key lives only in the protected GitHub `release` Environment.
+
+1. `npx @tauri-apps/cli@2 signer generate -w "$HOME\.tauri\badapple.key"` (set a password).
+2. Paste the content of `badapple.key.pub` into `assets/updater.pub` and commit it. **Never commit the private key**; back it up offline.
+3. **Settings › Environments**: create `release`, enable **Required reviewers**, restrict deployments to tags `v*`, add secrets `BA_UPDATER_KEY` (content of `badapple.key`) and `BA_UPDATER_KEY_PASSWORD` (empty string if none).
+4. Recommended: a Ruleset for `refs/tags/v*` (admins only) and no force-push on the default branch.
+5. Release: bump `version` in `Cargo.toml`, commit, `git tag vX.Y.Z`, `git push origin main --tags`, then approve the `sign` job in Actions.
+
+Local build output: `dist\BadAppleScreenSaver-rs.scr` (`.\scripts\build.ps1`; `-Sign` also creates the signed update manifest). Do not replace the public key directly once released — add the new key as an extra line in `assets/updater.pub`, ship that version signed with the old key, then switch.
 
 ---
 

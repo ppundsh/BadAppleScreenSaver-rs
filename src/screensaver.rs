@@ -1,11 +1,19 @@
 use crate::audio::AudioPlayer;
 use crate::blur::{blur_and_dim_bgra, capture_desktop_rect, solid_background};
 use crate::config::{BackgroundMode, Config, OuterFillMode, ScaleMode};
+use crate::desktop_env;
+use crate::idle;
+use crate::glass::{self, GlassField, GridSample};
+use crate::wallpaper;
 use crate::media::VideoDecoder;
 use std::cell::RefCell;
 use std::time::{Duration, Instant};
 use windows::core::{w, PCWSTR};
-use windows::Win32::Foundation::{BOOL, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{
+    CloseHandle, GetLastError, BOOL, ERROR_ALREADY_EXISTS, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
+};
+use windows::Win32::System::Threading::CreateMutexW;
+use windows::Win32::UI::Input::{RegisterRawInputDevices, RAWINPUTDEVICE, RIDEV_INPUTSINK};
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, EndPaint, EnumDisplayMonitors, GetDC, GetMonitorInfoW, MonitorFromPoint,
     ReleaseDC, SetDIBitsToDevice, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HDC,
@@ -20,6 +28,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
     LoadCursorW, PeekMessageW, PostQuitMessage, RegisterClassW, SetForegroundWindow, ShowCursor,
     TranslateMessage, CS_HREDRAW, CS_VREDRAW, IDC_ARROW, MSG, PM_REMOVE, WM_DESTROY, WM_KEYDOWN,
     WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_PAINT, WM_RBUTTONDOWN, WM_SYSKEYDOWN,
+    PostMessageW, SC_MONITORPOWER, WM_ACTIVATEAPP, WM_INPUT, WM_SYSCOMMAND,
+    CallNextHookEx, RegisterDeviceNotificationW, SetWindowsHookExW, UnhookWindowsHookEx,
+    UnregisterDeviceNotification, DBT_DEVICEARRIVAL, DBT_DEVTYP_DEVICEINTERFACE, DBT_DEVTYP_VOLUME,
+    DEVICE_NOTIFY_ALL_INTERFACE_CLASSES, DEVICE_NOTIFY_WINDOW_HANDLE, DEV_BROADCAST_DEVICEINTERFACE_W,
+    DEV_BROADCAST_HDR, WH_KEYBOARD_LL, WM_DEVICECHANGE,
     WNDCLASSW, WS_CHILD, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
 };
 
@@ -55,6 +68,27 @@ struct ScreenSurface {
     y_map: Vec<BilinearSample>,
     smoothed_left_alpha: f32,
     smoothed_right_alpha: f32,
+    /// Destination column/row → Liquid Glass grid lookups (empty when the effect is off).
+    glass_x_map: Vec<GridSample>,
+    glass_y_map: Vec<GridSample>,
+}
+
+/// Precomputes bilinear grid lookups for every visible destination column/row so the per-pixel
+/// glass sample is continuous (no nearest-neighbour cell tiles).
+fn build_glass_maps(
+    x_map: &[BilinearSample],
+    y_map: &[BilinearSample],
+    src_w: usize,
+    src_h: usize,
+) -> (Vec<GridSample>, Vec<GridSample>) {
+    let Some((gw, gh)) = glass::grid_dims(src_w, src_h) else {
+        return (Vec::new(), Vec::new());
+    };
+    let pos = |s: &BilinearSample| s.i0 as f32 + s.w1 as f32 / 256.0;
+    (
+        glass::build_grid_map(x_map.iter().map(pos), src_w, gw),
+        glass::build_grid_map(y_map.iter().map(pos), src_h, gh),
+    )
 }
 
 thread_local! {
@@ -62,6 +96,32 @@ thread_local! {
     static IS_PREVIEW: RefCell<bool> = const { RefCell::new(false) };
     static START_TIME: RefCell<Option<Instant>> = const { RefCell::new(None) };
     static INIT_MOUSE: RefCell<Option<POINT>> = const { RefCell::new(None) };
+    /// "Lock on exit" is armed: also exit (and lock) on focus loss.
+    static LOCK_HARDENING: RefCell<bool> = const { RefCell::new(false) };
+    /// Lock-on-exit mode: any (non-display) device arrival also locks.
+    static LOCK_ON_ANY_DEVICE: RefCell<bool> = const { RefCell::new(true) };
+}
+
+fn startup_grace_passed(ms: u64) -> bool {
+    START_TIME.with(|t| {
+        t.borrow()
+            .map(|s| s.elapsed() > Duration::from_millis(ms))
+            .unwrap_or(false)
+    })
+}
+
+/// Low-level keyboard hook, installed only in lock-on-exit mode. Every key is swallowed so it
+/// never reaches another application (BadUSB "keyboards" type a whole command within
+/// milliseconds, faster than LockWorkStation completes) and counts as activity -> exit + lock.
+/// Ctrl+Alt+Del cannot be hooked; it is caught by the input-desktop check instead.
+unsafe extern "system" fn ll_keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if code >= 0 {
+        if startup_grace_passed(250) {
+            request_exit();
+        }
+        return LRESULT(1);
+    }
+    CallNextHookEx(None, code, wparam, lparam)
 }
 
 fn request_exit() {
@@ -78,71 +138,6 @@ fn build_edge_lut() -> [u8; 256] {
         *slot = (smooth * 255.0).round() as u8;
     }
     lut
-}
-
-/// Simulates a 3D curved bas-relief height map (128x72) of the Touhou character silhouette
-/// so Liquid Glass refracts across the blurred background around the character.
-fn build_glass_height_map(mask: &[u8], src_w: usize, src_h: usize, invert: bool) -> (Vec<u8>, usize, usize) {
-    let gw = 128usize;
-    let gh = ((src_h * gw) / src_w.max(1)).clamp(32, 128);
-    let mut hmap = vec![0u8; gw * gh];
-    let step_x = (src_w / gw).max(1);
-    let step_y = (src_h / gh).max(1);
-
-    for gy in 0..gh {
-        let sy = (gy * src_h / gh).min(src_h - 1);
-        for gx in 0..gw {
-            let sx = (gx * src_w / gw).min(src_w - 1);
-            let mut sum = 0u32;
-            let mut cnt = 0u32;
-            for dy in (0..step_y).step_by(2) {
-                let row = ((sy + dy).min(src_h - 1)) * src_w;
-                for dx in (0..step_x).step_by(2) {
-                    let mut v = mask[row + (sx + dx).min(src_w - 1)];
-                    if invert {
-                        v = 255 - v;
-                    }
-                    sum += v as u32;
-                    cnt += 1;
-                }
-            }
-            hmap[gy * gw + gx] = (sum / cnt.max(1)) as u8;
-        }
-    }
-
-    // 2-pass separable box blur (r=5) on 128x96 so the smooth 3D lens field
-    // extends outward into the surrounding blurred desktop around the Touhou character.
-    let mut tmp = vec![0u8; gw * gh];
-    for _ in 0..2 {
-        for y in 0..gh {
-            for x in 0..gw {
-                let mut acc = 0u32;
-                let mut cnt = 0u32;
-                let x0 = x.saturating_sub(5);
-                let x1 = (x + 5).min(gw - 1);
-                for xi in x0..=x1 {
-                    acc += hmap[y * gw + xi] as u32;
-                    cnt += 1;
-                }
-                tmp[y * gw + x] = (acc / cnt) as u8;
-            }
-        }
-        for x in 0..gw {
-            for y in 0..gh {
-                let mut acc = 0u32;
-                let mut cnt = 0u32;
-                let y0 = y.saturating_sub(5);
-                let y1 = (y + 5).min(gh - 1);
-                for yi in y0..=y1 {
-                    acc += tmp[yi * gw + x] as u32;
-                    cnt += 1;
-                }
-                hmap[y * gw + x] = (acc / cnt) as u8;
-            }
-        }
-    }
-
-    (hmap, gw, gh)
 }
 
 unsafe extern "system" fn wnd_proc(
@@ -173,6 +168,56 @@ unsafe extern "system" fn wnd_proc(
                     .unwrap_or(false)
             });
             if ready {
+                request_exit();
+            }
+            LRESULT(0)
+        }
+        WM_DEVICECHANGE
+            if !preview
+                && wparam.0 as u32 == DBT_DEVICEARRIVAL
+                && lparam.0 != 0
+                && LOCK_HARDENING.with(|f| *f.borrow()) =>
+        {
+            // A device was plugged in while protected: input devices always lock (BadUSB),
+            // other devices lock when the option is on; display/audio re-enumeration is ignored.
+            let hdr = &*(lparam.0 as *const DEV_BROADCAST_HDR);
+            let kind = if hdr.dbch_devicetype == DBT_DEVTYP_DEVICEINTERFACE {
+                let iface = &*(lparam.0 as *const DEV_BROADCAST_DEVICEINTERFACE_W);
+                Some(idle::classify_interface(iface.dbcc_classguid.to_u128()))
+            } else if hdr.dbch_devicetype == DBT_DEVTYP_VOLUME {
+                Some(idle::DeviceKind::Other)
+            } else {
+                None
+            };
+            let any = LOCK_ON_ANY_DEVICE.with(|f| *f.borrow());
+            if let Some(kind) = kind {
+                if startup_grace_passed(1000) && idle::arrival_should_lock(kind, any) {
+                    request_exit();
+                }
+            }
+            LRESULT(1)
+        }
+        WM_INPUT if !preview => {
+            // Raw keyboard input (registered with RIDEV_INPUTSINK).
+            let ready = START_TIME.with(|t| {
+                t.borrow()
+                    .map(|s| s.elapsed() > Duration::from_millis(250))
+                    .unwrap_or(false)
+            });
+            if ready {
+                request_exit();
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        WM_ACTIVATEAPP if !preview && wparam.0 == 0 => {
+            // Something else took the foreground (Win key, Alt+Tab, a popup): when we are going to
+            // lock, treat it as activity rather than leaving the desktop reachable.
+            let ready = START_TIME.with(|t| {
+                t.borrow()
+                    .map(|s| s.elapsed() > Duration::from_millis(500))
+                    .unwrap_or(false)
+            });
+            if ready && LOCK_HARDENING.with(|f| *f.borrow()) {
                 request_exit();
             }
             LRESULT(0)
@@ -480,10 +525,10 @@ fn composite_and_present(
     surface: &mut ScreenSurface,
     mask: &[u8],
     src_w: usize,
-    src_h: usize,
+    _src_h: usize,
     cfg: &Config,
     edge_lut: &[u8; 256],
-    glass_hmap: Option<&(Vec<u8>, usize, usize)>,
+    glass_field: Option<&GlassField>,
     lookahead_lr: (f32, f32),
     elapsed_secs: f64,
 ) {
@@ -529,7 +574,6 @@ fn composite_and_present(
     let max_y = total_h as isize - 1;
     let wave_phase = (elapsed_secs * 2.2) as f32;
     let glass_strength = cfg.glass_strength.clamp(0.0, 2.0);
-    let glass_scale_fp = (glass_strength * 256.0).round() as isize;
 
     for (row_idx, sy) in surface.y_map.iter().enumerate() {
         let dy = surface.dst_y + row_idx;
@@ -538,8 +582,13 @@ fn composite_and_present(
         let wy0 = sy.w0;
         let wy1 = sy.w1;
         let row_byte_off = (dy * total_w + surface.dst_x) * 4;
-        let wave_x = if glass_hmap.is_some() {
-            ((wave_phase + dy as f32 * 0.014).sin() * 3.0 * glass_strength).round() as isize
+        let glass_row = if glass_field.is_some() {
+            surface.glass_y_map.get(row_idx).copied()
+        } else {
+            None
+        };
+        let wave_x = if glass_row.is_some() {
+            ((wave_phase + dy as f32 * 0.011).sin() * 2.0 * glass_strength).round() as isize
         } else {
             0
         };
@@ -564,31 +613,26 @@ fn composite_and_present(
                 surface.frame_buf[px_off] = fg_b;
                 surface.frame_buf[px_off + 1] = fg_g;
                 surface.frame_buf[px_off + 2] = fg_r;
-            } else if let Some((hmap, gw, gh)) = glass_hmap {
-                // Liquid Glass only processes the blurred background around the character
-                let hx = ((sx.i0 * gw) / src_w).min(gw - 1);
-                let hy = ((sy.i0 * gh) / src_h).min(gh - 1);
-                let h_l = hmap[hy * gw + hx.saturating_sub(1)] as isize;
-                let h_r = hmap[hy * gw + (hx + 1).min(gw - 1)] as isize;
-                let h_u = hmap[hy.saturating_sub(1) * gw + hx] as isize;
-                let h_d = hmap[(hy + 1).min(gh - 1) * gw + hx] as isize;
-
-                let nx = ((h_l - h_r) * glass_scale_fp) >> 9;
-                let ny = ((h_u - h_d) * glass_scale_fp) >> 9;
-                let dx = surface.dst_x as isize + col_idx as isize;
+            } else if let (Some(field), Some(gy), Some(gx)) =
+                (glass_field, glass_row.as_ref(), surface.glass_x_map.get(col_idx))
+            {
+                // Liquid Glass: smooth (bilinear) refraction of the blurred background around
+                // the character, with slight chromatic dispersion and a directional rim light.
+                let (ddx, ddy, spec) = field.sample(gx, gy);
+                let dx = surface.dst_x as isize + col_idx as isize + wave_x;
                 let dy_i = dy as isize;
 
-                // Pure refractive lens distortion + subtle dispersion (no milky tint or halo)
-                let bx = (dx + wave_x + (nx * 8) / 10).clamp(0, max_x) as usize;
-                let by = (dy_i + (ny * 8) / 10).clamp(0, max_y) as usize;
-                let gx_p = (dx + wave_x + nx).clamp(0, max_x) as usize;
-                let gy_p = (dy_i + ny).clamp(0, max_y) as usize;
-                let rx = (dx + wave_x + (nx * 12) / 10).clamp(0, max_x) as usize;
-                let ry = (dy_i + (ny * 12) / 10).clamp(0, max_y) as usize;
+                let bx = (dx + (ddx * 7) / 8).clamp(0, max_x) as usize;
+                let by = (dy_i + (ddy * 7) / 8).clamp(0, max_y) as usize;
+                let gx_p = (dx + ddx).clamp(0, max_x) as usize;
+                let gy_p = (dy_i + ddy).clamp(0, max_y) as usize;
+                let rx = (dx + (ddx * 9) / 8).clamp(0, max_x) as usize;
+                let ry = (dy_i + (ddy * 9) / 8).clamp(0, max_y) as usize;
 
-                let bg_b = surface.bg_buf[(by * total_w + bx) * 4] as u32;
-                let bg_g = surface.bg_buf[(gy_p * total_w + gx_p) * 4 + 1] as u32;
-                let bg_r = surface.bg_buf[(ry * total_w + rx) * 4 + 2] as u32;
+                let lit = |v: u8| -> u32 { (v as i32 + spec).clamp(0, 255) as u32 };
+                let bg_b = lit(surface.bg_buf[(by * total_w + bx) * 4]);
+                let bg_g = lit(surface.bg_buf[(gy_p * total_w + gx_p) * 4 + 1]);
+                let bg_r = lit(surface.bg_buf[(ry * total_w + rx) * 4 + 2]);
 
                 if alpha == 0 {
                     surface.frame_buf[px_off] = bg_b as u8;
@@ -621,8 +665,75 @@ fn composite_and_present(
     present_buffer(surface.hwnd, surface.w, surface.h, &surface.frame_buf);
 }
 
-pub fn run_fullscreen(cfg: &Config) -> Result<(), String> {
-    let mut decoder = VideoDecoder::open(cfg.custom_video_path.as_deref(), cfg.use_16_9)?;
+struct BgContext {
+    can_capture: bool,
+    /// Lazily loaded (only when a capture is impossible or blank).
+    wallpaper: Option<Option<desktop_env::Wallpaper>>,
+    desk_color: [u8; 3],
+    /// Virtual-screen bounds (x, y, w, h) for the "Span" wallpaper style.
+    virt: (i32, i32, usize, usize),
+}
+
+fn virtual_bounds(monitors: &[MonitorRect]) -> (i32, i32, usize, usize) {
+    let x0 = monitors.iter().map(|m| m.x).min().unwrap_or(0);
+    let y0 = monitors.iter().map(|m| m.y).min().unwrap_or(0);
+    let x1 = monitors.iter().map(|m| m.x as i64 + m.w as i64).max().unwrap_or(1);
+    let y1 = monitors.iter().map(|m| m.y as i64 + m.h as i64).max().unwrap_or(1);
+    (x0, y0, (x1 - x0 as i64).max(1) as usize, (y1 - y0 as i64).max(1) as usize)
+}
+
+/// Real desktop capture when possible; otherwise the user's wallpaper laid out like Explorer
+/// does; otherwise the desktop colour.
+fn desktop_like_background(ctx: &mut BgContext, m: &MonitorRect) -> (Vec<u8>, &'static str) {
+    if ctx.can_capture {
+        let raw = capture_desktop_rect(m.x, m.y, m.w as i32, m.h as i32);
+        if !wallpaper::capture_looks_blank(&raw, m.w, m.h) {
+            return (raw, "desktop capture");
+        }
+    }
+    let desk_color = ctx.desk_color;
+    let (vx, vy, vw, vh) = ctx.virt;
+    if let Some(wp) = ctx.wallpaper.get_or_insert_with(desktop_env::load_wallpaper) {
+        let canvas = wallpaper::Canvas {
+            w: vw,
+            h: vh,
+            off_x: (m.x - vx).max(0) as usize,
+            off_y: (m.y - vy).max(0) as usize,
+        };
+        if let Some(buf) =
+            wallpaper::compose(&wp.bgra, wp.w, wp.h, wp.style, m.w, m.h, canvas, desk_color)
+        {
+            return (buf, "wallpaper fallback");
+        }
+    }
+    (solid_background(m.w, m.h, desk_color), "desktop colour fallback")
+}
+
+/// `from_watcher`: started by the idle watcher / tray ("Enter protection"), i.e. on the user's
+/// own desktop. Only then is "lock on exit" applied: a Windows-started screensaver runs on the
+/// isolated `Screen-saver` desktop (Windows locks there itself if configured), and the settings
+/// "Preview" / Explorer "Test" runs should never lock.
+pub fn run_fullscreen(cfg: &Config, from_watcher: bool) -> Result<(), String> {
+    // Started by the (efficiency-mode) watcher or not: playback must never be power-throttled.
+    crate::watcher::leave_efficiency_mode();
+    // One fullscreen instance per session (Windows + watcher could otherwise overlap).
+    let _single = match unsafe { CreateMutexW(None, true, w!("Local\\BadAppleScreenSaver-rs.saver")) } {
+        Ok(h) => {
+            if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+                unsafe {
+                    let _ = CloseHandle(h);
+                }
+                return Ok(());
+            }
+            Some(h)
+        }
+        Err(_) => None,
+    };
+
+    // A broken / hostile custom video must not leave the user with a dead screensaver:
+    // fall back to the embedded clip.
+    let mut decoder = VideoDecoder::open(cfg.custom_video_path.as_deref(), cfg.use_16_9)
+        .or_else(|_| VideoDecoder::open(None, cfg.use_16_9))?;
     let src_w = decoder.width;
     let src_h = decoder.height;
     let monitors = collect_all_monitors();
@@ -631,26 +742,36 @@ pub fn run_fullscreen(cfg: &Config) -> Result<(), String> {
     }
     let edge_lut = build_edge_lut();
 
+    // Desktop-like backgrounds. On the secure "Screen-saver" desktop ("On resume, display logon
+    // screen") the user's desktop cannot be captured, so fall back to the wallpaper.
+    // Desktop we run on; the input desktop must stay this one (see the lock hardening below).
+    let our_desktop = desktop_env::current_desktop_name();
+    let mut bg_ctx = BgContext {
+        can_capture: desktop_env::on_default_desktop(),
+        wallpaper: None,
+        desk_color: desktop_env::desktop_color(),
+        virt: virtual_bounds(&monitors),
+    };
     let mut prepared_bgs = Vec::with_capacity(monitors.len());
-    for m in &monitors {
+    for (i, m) in monitors.iter().enumerate() {
         let black_only = !cfg.all_monitors && !m.is_primary;
-        let bg = if black_only {
-            solid_background(m.w, m.h, [0, 0, 0])
+        let (bg, source) = if black_only {
+            (solid_background(m.w, m.h, [0, 0, 0]), "black (secondary)")
         } else {
             match cfg.background_mode {
-                BackgroundMode::Solid => solid_background(m.w, m.h, cfg.solid_bg_color),
+                BackgroundMode::Solid => (solid_background(m.w, m.h, cfg.solid_bg_color), "solid"),
                 BackgroundMode::Transparent => {
-                    let mut raw = capture_desktop_rect(m.x, m.y, m.w as i32, m.h as i32);
+                    let (mut raw, src) = desktop_like_background(&mut bg_ctx, m);
                     blur_and_dim_bgra(&mut raw, m.w, m.h, 0, cfg.bg_dim_opacity);
-                    raw
+                    (raw, src)
                 }
                 BackgroundMode::Blur => {
-                    let mut raw = capture_desktop_rect(m.x, m.y, m.w as i32, m.h as i32);
+                    let (mut raw, src) = desktop_like_background(&mut bg_ctx, m);
                     blur_and_dim_bgra(&mut raw, m.w, m.h, cfg.blur_radius, cfg.bg_dim_opacity);
-                    raw
+                    (raw, src)
                 }
                 BackgroundMode::LiquidGlass => {
-                    let mut raw = capture_desktop_rect(m.x, m.y, m.w as i32, m.h as i32);
+                    let (mut raw, src) = desktop_like_background(&mut bg_ctx, m);
                     blur_and_dim_bgra(
                         &mut raw,
                         m.w,
@@ -658,12 +779,16 @@ pub fn run_fullscreen(cfg: &Config) -> Result<(), String> {
                         cfg.blur_radius.max(12),
                         cfg.bg_dim_opacity,
                     );
-                    raw
+                    (raw, src)
                 }
             }
         };
+        let _ = (i, source);
         prepared_bgs.push((bg, black_only));
     }
+    let lock_after = from_watcher && cfg.lock_on_exit && bg_ctx.can_capture;
+    LOCK_HARDENING.with(|f| *f.borrow_mut() = lock_after);
+    LOCK_ON_ANY_DEVICE.with(|f| *f.borrow_mut() = cfg.lock_on_device_change);
 
     IS_PREVIEW.with(|p| *p.borrow_mut() = false);
     SHOULD_EXIT.with(|f| *f.borrow_mut() = false);
@@ -717,6 +842,12 @@ pub fn run_fullscreen(cfg: &Config) -> Result<(), String> {
 
             let (dst_x, dst_y, dst_w, dst_h, x_map, y_map) =
                 compute_layout(src_w, src_h, m.w, m.h, cfg.scale_mode);
+            let (glass_x_map, glass_y_map) =
+                if cfg.background_mode == BackgroundMode::LiquidGlass && !black_only {
+                    build_glass_maps(&x_map, &y_map, src_w, src_h)
+                } else {
+                    (Vec::new(), Vec::new())
+                };
 
             surfaces.push(ScreenSurface {
                 hwnd,
@@ -733,20 +864,88 @@ pub fn run_fullscreen(cfg: &Config) -> Result<(), String> {
                 y_map,
                 smoothed_left_alpha: 0.0,
                 smoothed_right_alpha: 0.0,
+                glass_x_map,
+                glass_y_map,
             });
         }
 
+        // Keyboard via Raw Input with RIDEV_INPUTSINK: key presses are seen even if Windows
+        // refused to make our window the foreground window (foreground-lock rules).
+        if let Some(first) = surfaces.first() {
+            let rid = RAWINPUTDEVICE {
+                usUsagePage: 0x01,
+                usUsage: 0x06, // keyboard
+                dwFlags: RIDEV_INPUTSINK,
+                hwndTarget: first.hwnd,
+            };
+            let _ = RegisterRawInputDevices(&[rid], std::mem::size_of::<RAWINPUTDEVICE>() as u32);
+        }
+
+        // Lock-on-exit hardening: swallow every key system-wide, and get told about every device
+        // interface that arrives (USB, HID, storage, ...).
+        let mut kb_hook = None;
+        let mut dev_notify = None;
+        if lock_after {
+            kb_hook = SetWindowsHookExW(WH_KEYBOARD_LL, Some(ll_keyboard_proc), hinstance, 0).ok();
+            if let Some(first) = surfaces.first() {
+                let filter = DEV_BROADCAST_DEVICEINTERFACE_W {
+                    dbcc_size: std::mem::size_of::<DEV_BROADCAST_DEVICEINTERFACE_W>() as u32,
+                    dbcc_devicetype: DBT_DEVTYP_DEVICEINTERFACE.0,
+                    ..Default::default()
+                };
+                dev_notify = RegisterDeviceNotificationW(
+                    first.hwnd,
+                    &filter as *const _ as *const core::ffi::c_void,
+                    DEVICE_NOTIFY_WINDOW_HANDLE | DEVICE_NOTIFY_ALL_INTERFACE_CLASSES,
+                )
+                .ok();
+            }
+        }
+
         ShowCursor(false);
-        let _audio = AudioPlayer::start(cfg);
+        let mut audio = AudioPlayer::start(cfg);
 
         let play_start = Instant::now();
         let mut last_tick = usize::MAX;
         let mut msg = MSG::default();
+        let display_off_at = idle::display_off_after_secs(cfg.display_off_minutes);
+        let mut display_off = false;
+        let mut last_desk_check = Instant::now();
 
         loop {
             while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
                 let _ = TranslateMessage(&msg);
                 DispatchMessageW(&msg);
+            }
+
+            // Lock hardening: if the input desktop changes (Ctrl+Alt+Del, UAC, Win+L...), treat
+            // it as activity so the session gets locked instead of exposing the desktop.
+            if lock_after && last_desk_check.elapsed() >= Duration::from_millis(100) {
+                last_desk_check = Instant::now();
+                let input = desktop_env::input_desktop_name();
+                let same = match (&input, &our_desktop) {
+                    (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+                    _ => false,
+                };
+                if !same {
+                    request_exit();
+                }
+            }
+
+            // "Turn the display off after N minutes": power the monitors down and stop drawing.
+            if let Some(at) = display_off_at {
+                if !display_off && play_start.elapsed().as_secs_f64() >= at {
+                    display_off = true;
+                    audio = None;
+                    if let Some(first) = surfaces.first() {
+                        let _ = PostMessageW(
+                            first.hwnd,
+                            WM_SYSCOMMAND,
+                            WPARAM(SC_MONITORPOWER as usize),
+                            LPARAM(2),
+                        );
+                    }
+                }
             }
 
             if play_start.elapsed() > Duration::from_millis(250) {
@@ -763,16 +962,25 @@ pub fn run_fullscreen(cfg: &Config) -> Result<(), String> {
                 break;
             }
 
+            if display_off {
+                std::thread::sleep(Duration::from_millis(50));
+                continue;
+            }
+
             let elapsed = play_start.elapsed().as_secs_f64();
             let tick = (elapsed * 30.0) as usize;
             if tick != last_tick {
                 last_tick = tick;
                 let (mask, look_lr) = decoder.frame_at(elapsed, cfg.invert_silhouette);
                 if mask.len() >= src_w * src_h {
-                    let glass_hmap = if cfg.background_mode == BackgroundMode::LiquidGlass
-                        && cfg.glass_strength > 0.001
-                    {
-                        Some(build_glass_height_map(mask, src_w, src_h, cfg.invert_silhouette))
+                    let glass_field = if cfg.background_mode == BackgroundMode::LiquidGlass {
+                        glass::build_field(
+                            mask,
+                            src_w,
+                            src_h,
+                            cfg.invert_silhouette,
+                            cfg.glass_strength,
+                        )
                     } else {
                         None
                     };
@@ -784,7 +992,7 @@ pub fn run_fullscreen(cfg: &Config) -> Result<(), String> {
                             src_h,
                             cfg,
                             &edge_lut,
-                            glass_hmap.as_ref(),
+                            glass_field.as_ref(),
                             look_lr,
                             elapsed,
                         );
@@ -795,6 +1003,26 @@ pub fn run_fullscreen(cfg: &Config) -> Result<(), String> {
             }
         }
 
+        // "Lock on exit": lock *before* tearing the windows down so the desktop is not exposed.
+        // Keep pumping messages meanwhile so the keyboard hook stays responsive and keeps
+        // swallowing keys until the lock screen is up; only then remove the hooks.
+        if lock_after && desktop_env::lock_workstation() {
+            let until = Instant::now() + Duration::from_millis(400);
+            while Instant::now() < until {
+                while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+        if let Some(h) = kb_hook {
+            let _ = UnhookWindowsHookEx(h);
+        }
+        if let Some(n) = dev_notify {
+            let _ = UnregisterDeviceNotification(n);
+        }
+        drop(audio);
         ShowCursor(true);
         for s in surfaces {
             let _ = DestroyWindow(s.hwnd);
@@ -812,7 +1040,10 @@ pub fn run_preview(parent_hwnd_val: isize, cfg: &Config) -> Result<(), String> {
     if !unsafe { windows::Win32::UI::WindowsAndMessaging::IsWindow(parent).as_bool() } {
         return Err("Preview parent HWND is not a valid window".to_string());
     }
-    let mut decoder = VideoDecoder::open(cfg.custom_video_path.as_deref(), cfg.use_16_9)?;
+    // A broken / hostile custom video must not leave the user with a dead screensaver:
+    // fall back to the embedded clip.
+    let mut decoder = VideoDecoder::open(cfg.custom_video_path.as_deref(), cfg.use_16_9)
+        .or_else(|_| VideoDecoder::open(None, cfg.use_16_9))?;
     let src_w = decoder.width;
     let src_h = decoder.height;
     let edge_lut = build_edge_lut();
@@ -874,6 +1105,8 @@ pub fn run_preview(parent_hwnd_val: isize, cfg: &Config) -> Result<(), String> {
             y_map,
             smoothed_left_alpha: 0.0,
             smoothed_right_alpha: 0.0,
+            glass_x_map: Vec::new(),
+            glass_y_map: Vec::new(),
         };
 
         let play_start = Instant::now();
