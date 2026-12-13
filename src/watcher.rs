@@ -18,6 +18,7 @@ use crate::desktop_env;
 use crate::i18n::strings;
 use crate::idle::{self, Arm, Suppress};
 use std::cell::RefCell;
+use std::path::PathBuf;
 use std::process::{Child, Command};
 use std::time::SystemTime;
 use windows::core::{w, HSTRING, PCWSTR};
@@ -53,7 +54,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon,
     DestroyMenu, DestroyWindow, DispatchMessageW, FindWindowW, GetCursorPos, GetMessageW,
     GetSystemMetrics, KillTimer, PostMessageW, PostQuitMessage, RegisterClassW,
-    RegisterWindowMessageW, SetCoalescableTimer, SetForegroundWindow, SystemParametersInfoW,
+    RegisterWindowMessageW, SetCoalescableTimer, SetForegroundWindow, SetTimer,
+    SystemParametersInfoW,
     TrackPopupMenu, TranslateMessage, HICON, ICONINFO, MF_SEPARATOR, MF_STRING, MSG, SM_CXSMICON,
     SM_CYSMICON, SPIF_SENDCHANGE, SPIF_UPDATEINIFILE, SPI_GETSCREENSAVERRUNNING,
     SPI_SETSCREENSAVEACTIVE, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, TPM_BOTTOMALIGN, TPM_RETURNCMD,
@@ -68,6 +70,8 @@ const RUN_KEY: PCWSTR = w!(r"Software\Microsoft\Windows\CurrentVersion\Run");
 const RUN_VALUE: PCWSTR = w!("BadAppleScreenSaver-rs");
 const WM_TRAY: u32 = WM_APP + 1;
 const TIMER_ID: usize = 1;
+/// Retries adding the tray icon while the taskbar is not ready yet (sign-in).
+const TRAY_TIMER_ID: usize = 2;
 const ID_START: usize = 1001;
 const ID_SETTINGS: usize = 1002;
 const ID_EXIT: usize = 1003;
@@ -80,6 +84,10 @@ struct WatchState {
     saver: Option<Child>,
     icon: HICON,
     taskbar_created: u32,
+    /// Tick count when the watcher started: idle time is never counted from before this.
+    started_tick: u32,
+    tray_added: bool,
+    tray_retries: u32,
 }
 
 thread_local! {
@@ -105,35 +113,165 @@ pub fn is_running() -> bool {
 
 /// Applies `cfg.idle_watch_enabled`: registers/unregisters the sign-in autostart and starts the
 /// watcher if needed. A running watcher notices "disabled" on its next config reload and exits.
-pub fn sync_autostart(cfg: &Config) -> Result<(), String> {
-    if cfg.idle_watch_enabled {
-        let exe = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
-        let cmd = idle::run_key_command(&exe.to_string_lossy())
-            .ok_or("unsupported install path for autostart")?;
-        let wide: Vec<u16> = cmd.encode_utf16().chain(std::iter::once(0)).collect();
-        let st = unsafe {
-            RegSetKeyValueW(
+/// Sign-in launcher (autostart/helper.rs, built by build.rs). See `idle::run_key_command`
+/// for why the Run value cannot point at the `.scr` directly.
+static AUTOSTART_HELPER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/autostart-helper.exe"));
+const AUTOSTART_HELPER_NAME: &str = "BadAppleScreenSaver-rs-autostart.exe";
+
+fn autostart_helper_path() -> Result<PathBuf, String> {
+    let base = std::env::var_os("LOCALAPPDATA").ok_or("LOCALAPPDATA not set")?;
+    Ok(PathBuf::from(base)
+        .join("BadAppleScreenSaver-rs")
+        .join(AUTOSTART_HELPER_NAME))
+}
+
+/// Writes the helper next to the other per-user data if it is missing or outdated.
+fn install_autostart_helper() -> Result<PathBuf, String> {
+    if AUTOSTART_HELPER.is_empty() {
+        return Err("autostart helper not built (non-Windows build host)".into());
+    }
+    let path = autostart_helper_path()?;
+    if std::fs::read(&path).ok().as_deref() == Some(AUTOSTART_HELPER) {
+        return Ok(path);
+    }
+    let dir = path.parent().ok_or("bad helper path")?;
+    std::fs::create_dir_all(dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
+    let tmp = path.with_extension("exe.tmp");
+    std::fs::write(&tmp, AUTOSTART_HELPER).map_err(|e| format!("write helper: {e}"))?;
+    std::fs::rename(&tmp, &path).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        format!("install helper: {e}")
+    })?;
+    Ok(path)
+}
+
+/// Why autostart could not be set up.
+#[derive(Debug)]
+pub enum AutostartError {
+    /// No installed copy: not in System32 and not selected as the Windows screen saver.
+    NotInstalled,
+    Other(String),
+}
+
+impl From<String> for AutostartError {
+    fn from(e: String) -> Self {
+        AutostartError::Other(e)
+    }
+}
+
+impl From<&str> for AutostartError {
+    fn from(e: &str) -> Self {
+        AutostartError::Other(e.to_string())
+    }
+}
+
+const INSTALLED_SCR_NAME: &str = "BadAppleScreenSaver-rs.scr";
+/// Remembers where the user installed us, so that sign-in keeps working after the Windows
+/// screen saver is switched off (which deletes `SCRNSAVE.EXE`).
+const APP_KEY: PCWSTR = w!(r"Software\BadAppleScreenSaver-rs");
+const INSTALLED_VALUE: PCWSTR = w!("InstalledScr");
+
+/// Long, non-verbatim form of an existing `BadAppleScreenSaver-rs.scr`. `SCRNSAVE.EXE` is often
+/// stored as an 8.3 short path (`C:\Users\example\DOWNLO~1\BADAPP~1.SCR`); canonicalize expands it.
+fn normalize_installed(p: &str) -> Option<PathBuf> {
+    let p = PathBuf::from(p.trim());
+    if !p.is_absolute() || !p.is_file() {
+        return None;
+    }
+    let full = std::fs::canonicalize(&p).ok()?;
+    let s = full.to_string_lossy();
+    let plain = if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{rest}")
+    } else {
+        s.strip_prefix(r"\\?\").unwrap_or(&s).to_string()
+    };
+    let plain = PathBuf::from(plain);
+    plain
+        .file_name()
+        .is_some_and(|n| n.eq_ignore_ascii_case(INSTALLED_SCR_NAME))
+        .then_some(plain)
+}
+
+/// The installed `.scr` that sign-in should start -- never whatever copy happens to be running.
+/// 1) the file Windows uses as screen saver (right-click > Install sets it, wherever it is);
+/// 2) `%SystemRoot%\System32\BadAppleScreenSaver-rs.scr`; 3) the last installed path we saw.
+pub fn installed_scr() -> Option<PathBuf> {
+    let root = std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into());
+    let sys = PathBuf::from(root).join("System32").join(INSTALLED_SCR_NAME);
+    let remembered = reg_string(APP_KEY, INSTALLED_VALUE);
+    let found = [
+        reg_string(w!(r"Control Panel\Desktop"), w!("SCRNSAVE.EXE")),
+        Some(sys.to_string_lossy().into_owned()),
+        remembered.clone(),
+    ]
+    .into_iter()
+    .flatten()
+    .find_map(|c| normalize_installed(&c))?;
+    let text = found.to_string_lossy().into_owned();
+    if remembered.as_deref() != Some(text.as_str()) {
+        let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+        unsafe {
+            let _ = RegSetKeyValueW(
                 HKEY_CURRENT_USER,
-                RUN_KEY,
-                RUN_VALUE,
+                APP_KEY,
+                INSTALLED_VALUE,
                 REG_SZ.0,
                 Some(wide.as_ptr() as *const _),
                 (wide.len() * 2) as u32,
-            )
-        };
-        if st.is_err() {
-            return Err(format!("register autostart: {st:?}"));
+            );
         }
-        if !is_running() {
-            Command::new(exe)
-                .arg("/watch")
-                .spawn()
-                .map_err(|e| format!("start watcher: {e}"))?;
-        }
-    } else {
-        unsafe {
-            let _ = RegDeleteKeyValueW(HKEY_CURRENT_USER, RUN_KEY, RUN_VALUE);
-        }
+    }
+    Some(found)
+}
+
+/// Registers (or refreshes) `HKCU\...\Run` -> `"<helper>" "<installed .scr>"`.
+fn register_run_value(scr: &std::path::Path) -> Result<(), AutostartError> {
+    let helper = install_autostart_helper()?;
+    let cmd = idle::run_key_command(&helper.to_string_lossy(), &scr.to_string_lossy())
+        .ok_or("unsupported install path for autostart")?;
+    let wide: Vec<u16> = cmd.encode_utf16().chain(std::iter::once(0)).collect();
+    let st = unsafe {
+        RegSetKeyValueW(
+            HKEY_CURRENT_USER,
+            RUN_KEY,
+            RUN_VALUE,
+            REG_SZ.0,
+            Some(wide.as_ptr() as *const _),
+            (wide.len() * 2) as u32,
+        )
+    };
+    if st.is_err() {
+        return Err(format!("register autostart: {st:?}").into());
+    }
+    Ok(())
+}
+
+fn remove_autostart() {
+    unsafe {
+        let _ = RegDeleteKeyValueW(HKEY_CURRENT_USER, RUN_KEY, RUN_VALUE);
+    }
+    if let Ok(p) = autostart_helper_path() {
+        let _ = std::fs::remove_file(p);
+    }
+}
+
+/// Applies the idle-watch setting: Run value + running watcher, both from the *installed* copy.
+pub fn sync_autostart(cfg: &Config) -> Result<(), AutostartError> {
+    if !cfg.idle_watch_enabled {
+        remove_autostart();
+        return Ok(());
+    }
+    let Some(scr) = installed_scr() else {
+        // Never leave sign-in pointing at a build folder or a moved file.
+        remove_autostart();
+        return Err(AutostartError::NotInstalled);
+    };
+    register_run_value(&scr)?;
+    if !is_running() {
+        Command::new(&scr)
+            .arg("/watch")
+            .spawn()
+            .map_err(|e| format!("start watcher: {e}"))?;
     }
     Ok(())
 }
@@ -216,6 +354,8 @@ pub fn windows_saver_info() -> WinSaverInfo {
 /// Sets Windows' own screen saver to "(None)" for the current user, the same way the Windows
 /// dialog does (removes SCRNSAVE.EXE and clears ScreenSaveActive). No admin needed.
 pub fn disable_windows_saver() -> Result<(), String> {
+    // Remember a right-click-installed path before SCRNSAVE.EXE disappears (idle watcher).
+    let _ = installed_scr();
     unsafe {
         let _ = RegDeleteKeyValueW(
             HKEY_CURRENT_USER,
@@ -349,7 +489,7 @@ fn on_timer(hwnd: HWND) {
             return Some(5_000);
         };
         st.arm.observe_input(last);
-        let idle = idle::idle_ms(now_tick(), last);
+        let idle = idle::effective_idle_ms(now_tick(), last, st.started_tick);
         // Only pay for the suppression queries once we are close to triggering.
         let near =
             idle + 1_000 >= st.cfg.idle_minutes as u64 * 60_000 && st.arm.armed && !saver_running;
@@ -568,12 +708,43 @@ fn tray_data(hwnd: HWND, icon: HICON, cfg: &Config) -> NOTIFYICONDATAW {
     nid
 }
 
-fn add_tray_icon(hwnd: HWND, st: &WatchState) {
+/// Adds (or, if it already exists, refreshes) the tray icon. False while the taskbar is not
+/// ready -- typical right after sign-in when the Run key starts us before Explorer.
+fn add_tray_icon(hwnd: HWND, st: &WatchState) -> bool {
     unsafe {
         let mut nid = tray_data(hwnd, st.icon, &st.cfg);
-        let _ = Shell_NotifyIconW(NIM_ADD, &nid);
-        nid.Anonymous.uVersion = NOTIFYICON_VERSION_4;
-        let _ = Shell_NotifyIconW(NIM_SETVERSION, &nid);
+        // NIM_ADD can report failure after a timeout although the icon was added; NIM_MODIFY
+        // succeeding means it is there.
+        let ok = Shell_NotifyIconW(NIM_ADD, &nid).as_bool()
+            || Shell_NotifyIconW(NIM_MODIFY, &nid).as_bool();
+        if ok {
+            nid.Anonymous.uVersion = NOTIFYICON_VERSION_4;
+            let _ = Shell_NotifyIconW(NIM_SETVERSION, &nid);
+        }
+        ok
+    }
+}
+
+/// Keep trying every 2 s (up to ~5 min) until the taskbar accepts the icon; "TaskbarCreated"
+/// covers an Explorer that starts later or restarts.
+fn ensure_tray_icon(hwnd: HWND) {
+    let done = STATE.with(|s| {
+        let Ok(mut g) = s.try_borrow_mut() else {
+            return false;
+        };
+        let Some(st) = g.as_mut() else { return true };
+        if !st.tray_added {
+            st.tray_added = add_tray_icon(hwnd, st);
+            st.tray_retries += 1;
+        }
+        st.tray_added || st.tray_retries >= 150
+    });
+    unsafe {
+        if done {
+            let _ = KillTimer(hwnd, TRAY_TIMER_ID);
+        } else {
+            SetTimer(hwnd, TRAY_TIMER_ID, 2_000, None);
+        }
     }
 }
 
@@ -636,6 +807,10 @@ unsafe extern "system" fn wnd_proc(
             on_timer(hwnd);
             LRESULT(0)
         }
+        WM_TIMER if wparam.0 == TRAY_TIMER_ID => {
+            ensure_tray_icon(hwnd);
+            LRESULT(0)
+        }
         WM_TRAY => {
             // NOTIFYICON_VERSION_4: event in LOWORD(lParam)
             match (lparam.0 as u32) & 0xFFFF {
@@ -664,6 +839,7 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_DESTROY => {
             let _ = KillTimer(hwnd, TIMER_ID);
+            let _ = KillTimer(hwnd, TRAY_TIMER_ID);
             STATE.with(|s| {
                 if let Ok(g) = s.try_borrow() {
                     if let Some(st) = g.as_ref() {
@@ -681,14 +857,16 @@ unsafe extern "system" fn wnd_proc(
             LRESULT(0)
         }
         m if m == taskbar_created && m != 0 => {
-            // Explorer restarted: re-add the icon.
+            // Explorer (re)started: (re-)add the icon, retrying if it is not ready yet.
             STATE.with(|s| {
-                if let Ok(g) = s.try_borrow() {
-                    if let Some(st) = g.as_ref() {
-                        add_tray_icon(hwnd, st);
+                if let Ok(mut g) = s.try_borrow_mut() {
+                    if let Some(st) = g.as_mut() {
+                        st.tray_added = false;
+                        st.tray_retries = 0;
                     }
                 }
             });
+            ensure_tray_icon(hwnd);
             LRESULT(0)
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
@@ -708,6 +886,11 @@ pub fn run_watcher() -> Result<(), String> {
         let cfg = Config::load();
         if !cfg.idle_watch_enabled {
             return Ok(());
+        }
+        // Repair the Run value on every start: older builds pointed it at the .scr itself,
+        // which Explorer starts as `/S` (screensaver once, no watcher) at sign-in.
+        if let Some(scr) = installed_scr() {
+            let _ = register_run_value(&scr);
         }
 
         let hinstance = GetModuleHandleW(None).map_err(|e| format!("GetModuleHandleW: {e}"))?;
@@ -746,11 +929,14 @@ pub fn run_watcher() -> Result<(), String> {
             saver: None,
             icon: make_tray_icon(taskbar_is_dark()),
             taskbar_created: RegisterWindowMessageW(w!("TaskbarCreated")),
+            started_tick: now_tick(),
+            tray_added: false,
+            tray_retries: 0,
         };
         TASKBAR_CREATED.with(|c| c.set(st.taskbar_created));
         CONFIG_CHANGED.with(|c| c.set(config_changed_msg()));
-        add_tray_icon(hwnd, &st);
         STATE.with(|s| *s.borrow_mut() = Some(st));
+        ensure_tray_icon(hwnd);
         schedule(hwnd, 1_000);
         enter_efficiency_mode();
         // Start-up (window class, icon, registry, ...) touched pages it will not need again:

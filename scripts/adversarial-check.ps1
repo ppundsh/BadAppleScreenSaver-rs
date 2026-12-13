@@ -60,6 +60,15 @@ try {
         if ($LASTEXITCODE -ne 0) { Fail "cargo test failed ($LASTEXITCODE)" } else { Pass "cargo test" }
     }
 
+    # ------------------------------------------------------------------ 1b. supply chain
+    Step 'Supply chain: cargo deny check (deny.toml)'
+    if (Get-Command cargo-deny -ErrorAction SilentlyContinue) {
+        cargo deny check
+        if ($LASTEXITCODE -ne 0) { Fail "cargo deny check failed ($LASTEXITCODE)" } else { Pass 'cargo deny: advisories, licenses, bans, sources' }
+    } else {
+        Warn 'cargo-deny not installed (cargo install cargo-deny --locked); CI still runs it'
+    }
+
     # ------------------------------------------------------------------ 2. build
     if (-not $SkipBuild) {
         Step "Release build (path-remapped)"

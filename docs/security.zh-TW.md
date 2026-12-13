@@ -66,10 +66,11 @@
 | Ctrl+Alt+Del | 安全注意序列無法攔截，會切到 Winlogon 安全畫面；此時 session 尚未鎖定，可從那裡開工作管理員結束螢幕保護程式。 | 鎖定模式下每 100 ms 檢查輸入桌面，一離開 `Default` 即視為有人操作並 `LockWorkStation()`。 |
 | Win 鍵、Alt+Tab、彈出視窗搶走焦點 | 開始功能表等 shell UI 可能蓋過螢幕保護程式。 | `WM_ACTIVATEAPP(false)` 視為有人操作並鎖定。 |
 | 前景鎖定規則導致視窗不是前景 | 鍵盤輸入可能送到底下的程式。 | 鍵盤改用 Raw Input（`RIDEV_INPUTSINK`），不需前景也能偵測；第一個按鍵即鎖定。 |
+| 其他程式的視窗或通知跳到保護畫面上方 | 置頂視窗、通知（toast）不必取得前景就能蓋在保護畫面上，內容會被看到，滑鼠也可能點到它。 | 保護期間安裝低階滑鼠攔截（`WH_MOUSE_LL`），所有滑鼠事件一律吞掉，移動或按鍵即鎖定；每 100 ms 檢查 Z 順序，有開始保護時不存在的其他程式視窗出現在上方就立即鎖定（可關閉；關閉時改為取消該視窗的置頂、保護結束後恢復，但 Windows 通知等系統層級視窗與以系統管理員執行的程式無法被壓下），並把保護視窗重新置頂（`HWND_TOPMOST`，不搶焦點）。會主動搶前景的視窗由 `WM_ACTIVATEAPP` 處理。 |
 | 偽裝成鍵盤的惡意 USB（BadUSB / Rubber Ducky） | 插上後以極快速度打字，可能在鎖定完成前把指令送進桌面程式。 | 保護期間安裝低階鍵盤攔截（`WH_KEYBOARD_LL`），所有按鍵一律吞掉、不送進任何程式；鍵盤／滑鼠／HID 介面一插入（`DBT_DEVICEARRIVAL`）就立即鎖定，通常在它開始打字前。 |
 | 插入其他 USB 或外接裝置 | 保護模式下理論上就應是鎖定狀態。 | 設定「插入任何 USB 或外接裝置時也鎖定」，預設開啟；螢幕、顯示卡與 HDMI/DP 音訊端點的重新列舉（螢幕休眠或喚醒時常見）不會觸發。 |
 | 程式當掉或被同使用者的程式強制結束 | 不會鎖定（Windows 原生模式由 Winlogon 保證）。 | 無法完全避免；能做到這點的程式本來就以使用者身分執行。建議另以「動態鎖定」或群組原則「互動式登入：電腦閒置限制」作後備。公用／受管理電腦建議維持 Windows 原生的「繼續執行後，顯示登入畫面」。 |
-| 開機自動執行（`HKCU\...\Run`） | 指向 `.scr` 所在路徑；若放在使用者可寫入的資料夾，同使用者的惡意程式可替換。 | 只寫目前使用者機碼、不需系統管理員；路徑一律加引號並拒絕含引號、控制字元、相對路徑（對抗性測試驗證無法注入參數）。建議安裝到 `System32`。 |
+| 開機自動執行（`HKCU\...\Run`） | Explorer 以檔案關聯啟動 Run 項目，`.scr` 會被改成 `"%1" /S` 而丟掉 `/watch`，因此改指向 `%LOCALAPPDATA%\BadAppleScreenSaver-rs\BadAppleScreenSaver-rs-autostart.exe`（僅使用標準函式庫的小型啟動器，內嵌於主程式、啟動監看時自動寫入或更新）。它位於使用者可寫入的資料夾，同使用者的惡意程式可替換；但這類程式本來就能直接改寫 Run 機碼，權限沒有擴大。 | 只寫目前使用者機碼、不需系統管理員；兩個路徑都加引號並拒絕含引號、控制字元、相對路徑與錯誤副檔名（對抗性測試驗證無法注入參數）；啟動器只接受一個絕對路徑的 `.scr` 參數，以 CreateProcess 執行 `/watch`。停用時刪除 Run 值與啟動器。建議 `.scr` 安裝到 `System32`。 |
 | 關閉螢幕 | 只讓螢幕斷電。 | 只對自己的視窗送 `SC_MONITORPOWER`，不廣播；斷電期間任何輸入仍會結束並鎖定。 |
 | 多重啟動 | Windows 與監看程式可能同時啟動螢幕保護程式。 | `/s` 與 `/watch` 皆有 session 範圍的單一執行個體 mutex；設定頁可一鍵把 Windows 螢幕保護程式設為「(無)」。 |
 
@@ -103,3 +104,12 @@
 .\scripts\adversarial-check.ps1                    # 完整檢查
 .\scripts\adversarial-check.ps1 -FuzzIters 100000  # 長時間模糊測試
 ```
+
+
+## 供應鏈（cargo-deny）
+`deny.toml` 定義依賴套件規則，CI 的 `deny` job 與 `scripts\adversarial-check.ps1` 都會執行 `cargo deny check`，沒通過就不會進入簽章：
+- **advisories**：比對 RustSec 漏洞資料庫，已知漏洞與被撤回（yanked）的版本一律擋下；
+- **sources**：套件只能來自 crates.io，不允許 git 或其他 registry；
+- **bans**：禁止 `*` 版本需求；禁止 reqwest、hyper、curl、openssl 等 HTTP/TLS 套件出現（程式唯一的網路功能是 src/update 的 WinHTTP）；
+- **licenses**：只允許清單內的授權。
+所有建置都使用 `--locked`，只採用 `Cargo.lock` 記錄的版本。

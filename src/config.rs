@@ -53,8 +53,6 @@ pub struct Config {
     pub custom_audio_path: Option<String>,
     pub custom_video_path: Option<String>,
     pub language: Language,
-    /// Check GitHub for a newer release when the settings window opens (never during /s or /p).
-    pub auto_check_updates: bool,
     /// Idle-watcher mode (tray icon, started at sign-in): the app detects idleness itself and
     /// starts `/s --watcher` on the normal desktop, so the real desktop can be captured.
     /// (A screensaver started by Windows 8+ runs on the isolated `Screen-saver` desktop.)
@@ -68,6 +66,9 @@ pub struct Config {
     /// Lock-on-exit mode: also lock when any USB / external device is plugged in (input devices
     /// such as keyboards always lock). Entering protection means the PC is meant to be locked.
     pub lock_on_device_change: bool,
+    /// Lock-on-exit mode: lock when another program's window or a notification appears above
+    /// the protected screen. Off: such windows are pushed back below the saver instead.
+    pub lock_on_popup: bool,
     /// Settings window: navigation rail collapsed to icons (remembered between sessions).
     pub sidebar_collapsed: bool,
 }
@@ -93,12 +94,12 @@ impl Default for Config {
             custom_audio_path: None,
             custom_video_path: None,
             language: Language::ZhTw,
-            auto_check_updates: true,
             idle_watch_enabled: false,
             idle_minutes: 10,
             lock_on_exit: true,
             display_off_minutes: 0,
             lock_on_device_change: true,
+            lock_on_popup: true,
             sidebar_collapsed: false,
         }
     }

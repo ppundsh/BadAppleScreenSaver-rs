@@ -140,6 +140,12 @@ Outputs: `target\release\BadAppleScreenSaver-rs.exe` (raw), `dist\BadAppleScreen
   keyboard via Raw Input (`RIDEV_INPUTSINK`, works without foreground), mouse threshold/buttons,
   `WM_ACTIVATEAPP(false)` and an input-desktop check every 100 ms (Ctrl+Alt+Del/UAC/Win+L) all
   count as activity → `LockWorkStation()` **before** windows are destroyed.
+- While armed, a `WH_MOUSE_LL` hook swallows every mouse event (movement > 12 px / any button
+  -> exit), and a Z-order guard (every 100 ms) locks when a *new* foreign, visible, uncloaked
+  window appears above a saver window (baseline taken after 700 ms) when `lock_on_popup` is on;
+  otherwise foreign topmost windows above us get `HWND_NOTOPMOST` (restored on exit,
+  `demote_topmost`/`restore_topmost`; system bands and elevated windows can't be). All modes re-assert
+  `HWND_TOPMOST` without activation (`foreign_windows_above`, `idle::has_new_window`).
 - While armed, a `WH_KEYBOARD_LL` hook swallows every key (BadUSB keystrokes never reach other
   apps) and `RegisterDeviceNotificationW(DEVICE_NOTIFY_ALL_INTERFACE_CLASSES)` reports device
   arrivals: `idle::classify_interface` → HID/keyboard/mouse always lock, monitor/display/audio
@@ -154,6 +160,25 @@ Outputs: `target\release\BadAppleScreenSaver-rs.exe` (raw), `dist\BadAppleScreen
   "Disable" (deletes `SCRNSAVE.EXE` + `SPI_SETSCREENSAVEACTIVE`) and "Open Windows settings"
   (`%SystemRoot%\System32\control.exe desk.cpl,,@screensaver`).
 - The watcher refreshes the tray tooltip (`NIM_MODIFY`) whenever it reloads the config.
+- Autostart: Explorer starts Run entries via ShellExecute; for a `.scr` the `scrfile`
+  association (`"%1" /S`) drops `/watch`. So the Run value is `"<helper.exe>" "<scr>"`
+  (`idle::run_key_command`); the helper is `autostart/helper.rs` (std only), compiled by
+  build.rs with plain rustc into OUT_DIR, embedded via `include_bytes!`, written to
+  `%LOCALAPPDATA%\BadAppleScreenSaver-rs\BadAppleScreenSaver-rs-autostart.exe`; it starts
+  `"<scr>" /watch` with CreateProcess. `/watch` re-registers the Run value on every start
+  (repairs entries from older builds). Never point the Run value at the `.scr` again.
+- Autostart always targets the *installed* copy, never `current_exe()`.
+  `watcher::installed_scr`: 1) `SCRNSAVE.EXE` if it is ours (right-click > Install sets it to
+  the file *in place*, often as an 8.3 short path -> canonicalize), 2) System32, 3) the path
+  remembered in `HKCU\Software\BadAppleScreenSaver-rs\InstalledScr` (needed because turning the
+  Windows saver off deletes `SCRNSAVE.EXE`; `disable_windows_saver` records it first).
+  Not installed => Run value removed + `AutostartError::NotInstalled` (localized status).
+  Scripts must start `.scr` files with CreateProcess (`UseShellExecute = $false` or
+  `Start-Process -NoNewWindow`); plain `Start-Process` applies `"%1" /S` and drops arguments.
+- Sign-in: the Run key may start `/watch` before the taskbar exists and with no input since
+  boot. Idle time is `idle::effective_idle_ms` (never longer than the watcher's uptime, so it
+  does not trigger + lock right after logging in), and the tray icon is retried every 2 s
+  (`ensure_tray_icon`, NIM_ADD then NIM_MODIFY) until it sticks; `TaskbarCreated` re-adds it.
 - Resident-footprint rules for `/watch` (keep them): no 1 s polling — `idle::next_check_ms`
   sleeps until the trigger could possibly be due (≤ 60 s, 1 s near the threshold, 15 s while
   suppressed) via `SetCoalescableTimer`; Settings posts `BadAppleScreenSaver-rs.ConfigChanged`
@@ -182,6 +207,11 @@ Performance budget: compositing is single-threaded per surface at 30 fps; keep p
 a few table lookups. Measure on 4K before adding taps.
 
 ## Security conventions
+
+- Supply chain: `deny.toml` + `cargo deny check` (CI job `deny`, also adversarial-check).
+  Only crates.io, no git deps, RustSec advisories/yanked denied, license allow-list, HTTP/TLS
+  client crates banned (the only network code is WinHTTP). New dependency => re-run it; add a
+  license to the allow-list only after checking it. Builds always use `--locked`.
 
 - Treat `config.json`, custom media files, clipboard text and all network data as hostile.
   Config numbers are clamped and NaN-scrubbed in `Config::sanitize`; custom paths must pass

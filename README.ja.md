@@ -62,7 +62,7 @@ Copy-Item -Force target\release\BadAppleScreenSaver-rs.exe dist\BadAppleScreenSa
 ### 使用方法とインストール
 - **設定を開く**：`dist\BadAppleScreenSaver-rs.scr` をダブルクリックするか、右クリックして「構成」を選択します。
 - **今すぐスクリーンセーバーを起動**：`dist\BadAppleScreenSaver-rs.scr /s`
-- **Windows 11 へのインストール**：`BadAppleScreenSaver-rs.scr` を右クリックして「インストール」を選択するか、`C:\Windows\System32\` にコピーして Windows の「スクリーンセーバーの変更」から選択してください。
+- **Windows 11 へのインストール**：`BadAppleScreenSaver-rs.scr` を右クリックして「インストール」を選択するか、`C:\Windows\System32\` にコピーして Windows の「スクリーンセーバーの変更」から選択してください。「アイドル検出」モードはサインイン時に常に**インストール済みのファイル**を起動します。右クリック「インストール」はファイルをコピーせず、その場所のまま使用するため、先に `.scr` を固定のフォルダーに置いてからインストールしてください（後で移動・削除しないこと）。`C:\Windows\System32\` にコピーしても構いません。
 
 ### アンインストール方法
 - **自動削除（推奨）**：`dist\uninstall.bat` を実行してください（管理者権限を取得し、実行中のプロセス終了、`System32` / `SysWOW64` 内の `BadAppleScreenSaver-rs.scr` 削除、レジストリ `SCRNSAVE.EXE` の解除、`%APPDATA%\BadAppleScreenSaver-rs` と `%LOCALAPPDATA%\BadAppleScreenSaver-rs`（動画キャッシュ・更新の一時ファイル）の削除を行います）。

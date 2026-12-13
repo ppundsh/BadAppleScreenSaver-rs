@@ -1,0 +1,64 @@
+# cargo-deny: supply-chain checks for every dependency in Cargo.lock.
+#   cargo deny check            (all four checks)
+# Runs in CI (release.yml, job "deny") and in scripts\adversarial-check.ps1.
+# Docs: https://embarkstudios.github.io/cargo-deny/
+
+[graph]
+# The program only ships for Windows x64: judge exactly that dependency graph.
+targets = ["x86_64-pc-windows-msvc"]
+all-features = false
+
+# --- Known vulnerabilities / unmaintained / yanked crates (RustSec advisory DB) -------------
+[advisories]
+version = 2
+yanked = "deny"
+# Every ignore needs the advisory ID, a reason and a review date.
+ignore = []
+
+# --- Licenses: only these may appear in the shipped binary ---------------------------------
+[licenses]
+version = 2
+confidence-threshold = 0.93
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "0BSD",
+    "ISC",
+    "Zlib",
+    "BSL-1.0",
+    "Unlicense",
+    "Unicode-3.0",
+    "MPL-2.0",     # symphonia (audio decoding via rodio): file-level copyleft, GPL-3 compatible
+]
+exceptions = [
+    # This program itself.
+    { allow = ["GPL-3.0-or-later"], crate = "bad_apple_screensaver" },
+    # Fonts bundled by egui.
+    { allow = ["OFL-1.1", "LicenseRef-UFL-1.0"], crate = "epaint_default_fonts" },
+]
+
+# --- Banned crates / version hygiene --------------------------------------------------------
+[bans]
+# egui/winit pull a few duplicate versions (windows-sys, ...); not a security problem.
+multiple-versions = "allow"
+# `*` version requirements make builds non-reproducible.
+wildcards = "deny"
+allow-wildcard-paths = false
+deny = [
+    # Network / TLS stacks: the only network code is WinHTTP in src/update. A new HTTP client
+    # appearing in the graph means something now talks to the network on its own.
+    { crate = "reqwest" },
+    { crate = "ureq" },
+    { crate = "hyper" },
+    { crate = "curl" },
+    { crate = "openssl-sys" },
+]
+
+# --- Where crates may come from -------------------------------------------------------------
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

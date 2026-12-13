@@ -414,9 +414,6 @@ pub fn run_settings() -> Result<(), String> {
             let cfg_sidebar_collapsed = cfg.sidebar_collapsed;
             update::cleanup_stale_backups();
             let upd: UpdShared = Arc::new(Mutex::new(UpdState::Idle));
-            if cfg.auto_check_updates {
-                spawn_update_check(&upd, &cc.egui_ctx);
-            }
             setup_cjk_font(&cc.egui_ctx);
             apply_fluent_theme(&cc.egui_ctx, &pal);
             enable_win11_backdrop_blur(pal.is_dark);
@@ -2022,6 +2019,9 @@ impl SettingsApp {
                 ui.add_enabled_ui(lock_on, |ui| {
                     toggle_row(ui, &pal, s.device_lock_label, &mut self.cfg.lock_on_device_change);
                     ui.label(egui::RichText::new(s.device_lock_note).size(13.0).color(pal.text_secondary));
+                    ui.add_space(4.0);
+                    toggle_row(ui, &pal, s.popup_lock_label, &mut self.cfg.lock_on_popup);
+                    ui.label(egui::RichText::new(s.popup_lock_note).size(13.0).color(pal.text_secondary));
                 });
                 ui.add_space(6.0);
                 let (txt, col) = if self.watcher_running {
@@ -2090,9 +2090,16 @@ impl SettingsApp {
     fn save_and_apply(&mut self, s: &Strings) -> bool {
         match self.cfg.save() {
             Ok(()) => {
-                if let Err(e) = watcher::sync_autostart(&self.cfg) {
-                    self.status_msg = format!("{}: {e}", s.status_autostart_err);
-                    return false;
+                match watcher::sync_autostart(&self.cfg) {
+                    Ok(()) => {}
+                    Err(watcher::AutostartError::NotInstalled) => {
+                        self.status_msg = s.status_not_installed.to_string();
+                        return false;
+                    }
+                    Err(watcher::AutostartError::Other(e)) => {
+                        self.status_msg = format!("{}: {e}", s.status_autostart_err);
+                        return false;
+                    }
                 }
                 // Let a running watcher reload now (it no longer polls the file every second).
                 watcher::notify_config_changed();
@@ -2472,7 +2479,7 @@ impl SettingsApp {
     fn status_text(&self, s: &Strings) -> (String, egui::Color32) {
         let pal = self.pal;
         if !self.status_msg.is_empty() {
-            let is_err = [s.status_save_err, s.status_autostart_err, s.upd_error]
+            let is_err = [s.status_save_err, s.status_autostart_err, s.status_not_installed, s.upd_error]
                 .iter()
                 .any(|p| self.status_msg.starts_with(p));
             return (self.status_msg.clone(), if is_err { STATUS_WARN } else { pal.status_ok });
@@ -2599,9 +2606,6 @@ impl SettingsApp {
                 }
             }
             ui.add_space(4.0);
-            if fluent_checkbox(ui, &pal, &mut self.cfg.auto_check_updates, s.upd_auto) {
-                let _ = self.cfg.save();
-            }
             ui.label(egui::RichText::new(s.upd_note).small().color(pal.text_muted));
         });
     }

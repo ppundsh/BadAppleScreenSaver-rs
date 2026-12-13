@@ -62,7 +62,7 @@ Copy-Item -Force target\release\BadAppleScreenSaver-rs.exe dist\BadAppleScreenSa
 ### Usage & Installation
 - **Open Settings**: Double-click `dist\BadAppleScreenSaver-rs.scr`, or right-click and choose **Configure**.
 - **Run Immediately**: `dist\BadAppleScreenSaver-rs.scr /s`
-- **Install on Windows 11**: Right-click `BadAppleScreenSaver-rs.scr` and choose **Install**, or copy it to `C:\Windows\System32\` and select it in Windows **Change screen saver**.
+- **Install on Windows 11**: Right-click `BadAppleScreenSaver-rs.scr` and choose **Install**, or copy it to `C:\Windows\System32\` and select it in Windows **Change screen saver**. Idle-detection mode always starts the **installed** copy at sign-in. Right-click > Install does not copy the file; it uses it where it is, so put the `.scr` in a permanent folder first (and do not move or delete it afterwards), or copy it to `C:\Windows\System32\`.
 
 ### Uninstall
 - **Automatic (Recommended)**: Run `dist\uninstall.bat` (requests Administrator privileges, stops running processes, deletes `BadAppleScreenSaver-rs.scr` from `System32` / `SysWOW64`, clears `SCRNSAVE.EXE` in Registry, and removes `%APPDATA%\BadAppleScreenSaver-rs` plus the `%LOCALAPPDATA%\BadAppleScreenSaver-rs` video cache / staged updates).

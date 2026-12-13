@@ -5,6 +5,7 @@ title Bad Apple!! rs - Uninstall
 rem Remove the idle-watcher autostart for the *invoking* user before elevating (HKCU of an
 rem over-the-shoulder admin would be a different hive).
 reg delete "HKCU\Software\Microsoft\Windows\CurrentVersion\Run" /v BadAppleScreenSaver-rs /f >nul 2>&1
+reg delete "HKCU\Software\BadAppleScreenSaver-rs" /f >nul 2>&1
 
 echo [1/4] Checking Administrator privileges...
 net session >nul 2>&1

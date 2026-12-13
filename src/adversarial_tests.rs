@@ -656,17 +656,29 @@ fn adv_run_key_command_is_always_safely_quoted() {
     use crate::idle::run_key_command;
     let mut rng = Rng(0x0A17);
     let seeds = [r"C:\Windows\System32\BadAppleScreenSaver-rs.scr", r"\\nas\s\a.scr", r"D:\x y\b.scr"];
-    let tokens = ["\"", " /s", "\u{0}", "\r\n", "&calc", "\\", "%PATH%", "^", "\u{202E}"];
+    let helpers = [
+        r"C:\Users\example\AppData\Local\BadAppleScreenSaver-rs\BadAppleScreenSaver-rs-autostart.exe",
+        r"D:\x y\h.exe",
+    ];
+    let tokens = ["\"", " /s", "\u{0}", "\r\n", "&calc", "\\", "%PATH%", "^", "\u{202E}", "\u{e9}"];
     for i in 0..iters() * 2 {
         let seed = *rng.pick(&seeds);
         let m = mutate(&mut rng, seed.as_bytes(), &tokens);
         let p = String::from_utf8_lossy(&m).into_owned();
+        let hseed = *rng.pick(&helpers);
+        let hm = mutate(&mut rng, hseed.as_bytes(), &tokens);
+        let h = if rng.below(2) == 0 {
+            String::from_utf8_lossy(&hm).into_owned()
+        } else {
+            helpers[0].to_string()
+        };
         oracle("run_key", i, Duration::from_millis(10), || {
-            if let Some(cmd) = run_key_command(&p) {
-                assert!(cmd.starts_with('"') && cmd.ends_with("\" /watch"), "{cmd:?}");
-                assert_eq!(cmd.matches('"').count(), 2, "argument injection: {cmd:?}");
+            if let Some(cmd) = run_key_command(&h, &p) {
+                assert_eq!(cmd, format!("\"{h}\" \"{p}\""), "{cmd:?}");
+                assert_eq!(cmd.matches('"').count(), 4, "argument injection: {cmd:?}");
                 assert!(!cmd.chars().any(|c| c.is_control()), "{cmd:?}");
-                assert_eq!(&cmd[1..cmd.len() - "\" /watch".len()], p, "{cmd:?}");
+                assert!(h.to_ascii_lowercase().ends_with(".exe"), "{cmd:?}");
+                assert!(p.to_ascii_lowercase().ends_with(".scr"), "{cmd:?}");
             }
         });
     }

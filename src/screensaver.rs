@@ -12,7 +12,8 @@ use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{
     CloseHandle, GetLastError, BOOL, ERROR_ALREADY_EXISTS, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
 };
-use windows::Win32::System::Threading::CreateMutexW;
+use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
+use windows::Win32::System::Threading::{CreateMutexW, GetCurrentProcessId};
 use windows::Win32::UI::Input::{RegisterRawInputDevices, RAWINPUTDEVICE, RIDEV_INPUTSINK};
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, EndPaint, EnumDisplayMonitors, GetDC, GetMonitorInfoW, MonitorFromPoint,
@@ -32,7 +33,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, RegisterDeviceNotificationW, SetWindowsHookExW, UnhookWindowsHookEx,
     UnregisterDeviceNotification, DBT_DEVICEARRIVAL, DBT_DEVTYP_DEVICEINTERFACE, DBT_DEVTYP_VOLUME,
     DEVICE_NOTIFY_ALL_INTERFACE_CLASSES, DEVICE_NOTIFY_WINDOW_HANDLE, DEV_BROADCAST_DEVICEINTERFACE_W,
-    DEV_BROADCAST_HDR, WH_KEYBOARD_LL, WM_DEVICECHANGE,
+    DEV_BROADCAST_HDR, WH_KEYBOARD_LL, WM_DEVICECHANGE, GetWindow, GetWindowRect,
+    GetWindowThreadProcessId, IsWindowVisible, SetWindowPos, GW_HWNDPREV, HWND_TOPMOST,
+    GetWindowLongPtrW, GWL_EXSTYLE, HWND_NOTOPMOST, IsWindow,
+    MSLLHOOKSTRUCT, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, WH_MOUSE_LL,
     WNDCLASSW, WS_CHILD, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
 };
 
@@ -122,6 +126,149 @@ unsafe extern "system" fn ll_keyboard_proc(code: i32, wparam: WPARAM, lparam: LP
         return LRESULT(1);
     }
     CallNextHookEx(None, code, wparam, lparam)
+}
+
+/// Low-level mouse hook, lock-on-exit mode only. Every mouse event is swallowed, so a click can
+/// never reach a window that managed to appear above the saver (a notification, a popup);
+/// a real movement or any button / wheel counts as activity -> exit + lock.
+unsafe extern "system" fn ll_mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if code >= 0 {
+        if startup_grace_passed(300) {
+            if wparam.0 as u32 == WM_MOUSEMOVE {
+                let info = &*(lparam.0 as *const MSLLHOOKSTRUCT);
+                let moved = INIT_MOUSE.with(|m| {
+                    let mut m = m.borrow_mut();
+                    match *m {
+                        Some(o) => {
+                            let (dx, dy) = ((info.pt.x - o.x) as i64, (info.pt.y - o.y) as i64);
+                            dx * dx + dy * dy > 144
+                        }
+                        None => {
+                            *m = Some(info.pt);
+                            false
+                        }
+                    }
+                });
+                if moved {
+                    request_exit();
+                }
+            } else {
+                request_exit();
+            }
+        }
+        return LRESULT(1);
+    }
+    CallNextHookEx(None, code, wparam, lparam)
+}
+
+/// Visible, uncloaked top-level windows of *other* processes that sit above one of our saver
+/// windows in the Z order and overlap its monitor (notifications, popups that pushed
+/// themselves topmost, ...).
+unsafe fn foreign_windows_above(ours: &[(HWND, RECT)]) -> Vec<isize> {
+    let me = GetCurrentProcessId();
+    let mut found = Vec::new();
+    for &(hwnd, mon) in ours {
+        let mut cur = hwnd;
+        let mut steps = 0;
+        while let Ok(prev) = GetWindow(cur, GW_HWNDPREV) {
+            if prev.0.is_null() || steps > 4096 {
+                break;
+            }
+            steps += 1;
+            cur = prev;
+            if ours.iter().any(|(h, _)| *h == prev) || !IsWindowVisible(prev).as_bool() {
+                continue;
+            }
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(prev, Some(&mut pid));
+            if pid == me {
+                continue;
+            }
+            let mut cloaked = 0u32;
+            if DwmGetWindowAttribute(
+                prev,
+                DWMWA_CLOAKED,
+                &mut cloaked as *mut u32 as *mut _,
+                std::mem::size_of::<u32>() as u32,
+            )
+            .is_ok()
+                && cloaked != 0
+            {
+                continue;
+            }
+            let mut r = RECT::default();
+            if GetWindowRect(prev, &mut r).is_err() {
+                continue;
+            }
+            let overlap_w = r.right.min(mon.right) - r.left.max(mon.left);
+            let overlap_h = r.bottom.min(mon.bottom) - r.top.max(mon.top);
+            if overlap_w > 0 && overlap_h > 0 && !found.contains(&(prev.0 as isize)) {
+                found.push(prev.0 as isize);
+            }
+        }
+    }
+    found
+}
+
+/// Put our windows back on top of every ordinary topmost window, without stealing focus.
+unsafe fn reassert_topmost(ours: &[(HWND, RECT)]) {
+    for &(hwnd, _) in ours {
+        let _ = SetWindowPos(
+            hwnd,
+            HWND_TOPMOST,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+        );
+    }
+}
+
+/// Push foreign "always on top" windows that rose above the saver back into the normal band
+/// (no activation). Returns the ones changed so they can be restored afterwards.
+/// Windows in system Z bands (notification toasts, Start, OSDs) and windows of elevated
+/// processes (UIPI) cannot be changed; SetWindowPos simply fails for them.
+unsafe fn demote_topmost(windows: &[isize], demoted: &mut Vec<isize>) {
+    for &raw in windows {
+        let h = HWND(raw as *mut _);
+        let ex = GetWindowLongPtrW(h, GWL_EXSTYLE) as u32;
+        if ex & WS_EX_TOPMOST.0 == 0 {
+            continue;
+        }
+        if SetWindowPos(
+            h,
+            HWND_NOTOPMOST,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+        )
+        .is_ok()
+            && !demoted.contains(&raw)
+        {
+            demoted.push(raw);
+        }
+    }
+}
+
+/// Give the demoted windows their "always on top" back once protection ends.
+unsafe fn restore_topmost(demoted: &[isize]) {
+    for &raw in demoted {
+        let h = HWND(raw as *mut _);
+        if IsWindow(h).as_bool() {
+            let _ = SetWindowPos(
+                h,
+                HWND_TOPMOST,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+            );
+        }
+    }
 }
 
 fn request_exit() {
@@ -884,9 +1031,11 @@ pub fn run_fullscreen(cfg: &Config, from_watcher: bool) -> Result<(), String> {
         // Lock-on-exit hardening: swallow every key system-wide, and get told about every device
         // interface that arrives (USB, HID, storage, ...).
         let mut kb_hook = None;
+        let mut mouse_hook = None;
         let mut dev_notify = None;
         if lock_after {
             kb_hook = SetWindowsHookExW(WH_KEYBOARD_LL, Some(ll_keyboard_proc), hinstance, 0).ok();
+            mouse_hook = SetWindowsHookExW(WH_MOUSE_LL, Some(ll_mouse_proc), hinstance, 0).ok();
             if let Some(first) = surfaces.first() {
                 let filter = DEV_BROADCAST_DEVICEINTERFACE_W {
                     dbcc_size: std::mem::size_of::<DEV_BROADCAST_DEVICEINTERFACE_W>() as u32,
@@ -901,6 +1050,28 @@ pub fn run_fullscreen(cfg: &Config, from_watcher: bool) -> Result<(), String> {
                 .ok();
             }
         }
+
+        // Z-order guard: our windows + their monitor rects.
+        let guard: Vec<(HWND, RECT)> = surfaces
+            .iter()
+            .zip(monitors.iter())
+            .map(|(s, m)| {
+                (
+                    s.hwnd,
+                    RECT {
+                        left: m.x,
+                        top: m.y,
+                        right: m.x + m.w as i32,
+                        bottom: m.y + m.h as i32,
+                    },
+                )
+            })
+            .collect();
+        reassert_topmost(&guard);
+        let mut zorder_baseline: Option<Vec<isize>> = None;
+        let lock_on_popup = lock_after && cfg.lock_on_popup;
+        let mut demoted: Vec<isize> = Vec::new();
+        let mut last_zorder_check = Instant::now();
 
         ShowCursor(false);
         let mut audio = AudioPlayer::start(cfg);
@@ -930,6 +1101,29 @@ pub fn run_fullscreen(cfg: &Config, from_watcher: bool) -> Result<(), String> {
                 if !same {
                     request_exit();
                 }
+            }
+
+            // Z-order guard. Another program can push a window above the saver without taking
+            // the foreground (notification toasts, "always on top" popups), which would show its
+            // content -- and, without the mouse hook, accept clicks -- on a protected screen.
+            // "Lock on pop-up": a new foreign window above us counts as activity -> exit + lock.
+            // Windows already above us at start (system overlays) are the baseline.
+            // Otherwise: strip "always on top" from foreign windows above us (restored on exit)
+            // and move our windows back on top.
+            let zorder_every = if lock_after { 100 } else { 250 };
+            if last_zorder_check.elapsed() >= Duration::from_millis(zorder_every) {
+                last_zorder_check = Instant::now();
+                let above = foreign_windows_above(&guard);
+                if lock_on_popup {
+                    match &zorder_baseline {
+                        None if startup_grace_passed(700) => zorder_baseline = Some(above),
+                        Some(base) if idle::has_new_window(&above, base) => request_exit(),
+                        _ => {}
+                    }
+                } else if !above.is_empty() {
+                    demote_topmost(&above, &mut demoted);
+                }
+                reassert_topmost(&guard);
             }
 
             // "Turn the display off after N minutes": power the monitors down and stop drawing.
@@ -1016,7 +1210,11 @@ pub fn run_fullscreen(cfg: &Config, from_watcher: bool) -> Result<(), String> {
                 std::thread::sleep(Duration::from_millis(10));
             }
         }
+        restore_topmost(&demoted);
         if let Some(h) = kb_hook {
+            let _ = UnhookWindowsHookEx(h);
+        }
+        if let Some(h) = mouse_hook {
             let _ = UnhookWindowsHookEx(h);
         }
         if let Some(n) = dev_notify {

@@ -25,6 +25,14 @@ pub fn idle_ms(now_tick: u32, last_input_tick: u32) -> u64 {
     now_tick.wrapping_sub(last_input_tick) as u64
 }
 
+/// Idle time as the watcher should see it: never longer than the watcher has been running.
+/// At sign-in there may be no input since boot (Windows Hello, auto-logon, input on the
+/// logon desktop is not counted), so the raw value can already exceed the threshold and the
+/// saver would start -- and lock -- right after logging in.
+pub fn effective_idle_ms(now_tick: u32, last_input_tick: u32, started_tick: u32) -> u64 {
+    idle_ms(now_tick, last_input_tick).min(now_tick.wrapping_sub(started_tick) as u64)
+}
+
 /// Watcher state machine. After the screensaver ran, the watcher stays *disarmed* until new
 /// input arrives (otherwise it would restart the screensaver immediately after it exits).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -68,26 +76,41 @@ pub fn should_trigger(
     arm.armed && !saver_running && !sup.any() && idle_ms >= threshold
 }
 
-/// Command line stored in `HKCU\...\Run` to start the watcher at sign-in. The path is always
-/// quoted; paths that cannot be quoted safely (embedded quotes, control characters, relative or
-/// over-long paths) are rejected.
-pub fn run_key_command(exe: &str) -> Option<String> {
-    let ok_len = !exe.is_empty() && exe.len() <= 1024;
-    let no_bad = !exe.chars().any(|c| c == '"' || c.is_control());
-    let abs = {
-        let b = exe.as_bytes();
-        (b.len() > 3
-            && b[0].is_ascii_alphabetic()
-            && b[1] == b':'
-            && (b[2] == b'\\' || b[2] == b'/'))
-            || exe.starts_with("\\\\")
-    };
-    (ok_len && no_bad && abs && !exe.ends_with('\\')).then(|| format!("\"{exe}\" /watch"))
+/// Absolute local or UNC path without quotes or control characters (safe inside "...").
+fn safe_abs_path(p: &str, ext: &str) -> bool {
+    let ok_len = !p.is_empty() && p.len() <= 1024;
+    let no_bad = !p.chars().any(|c| c == '"' || c.is_control());
+    let b = p.as_bytes();
+    let abs = (b.len() > 3
+        && b[0].is_ascii_alphabetic()
+        && b[1] == b':'
+        && (b[2] == b'\\' || b[2] == b'/'))
+        || p.starts_with("\\\\");
+    let has_ext = p.len() > ext.len()
+        && p
+            .get(p.len() - ext.len()..)
+            .is_some_and(|t| t.eq_ignore_ascii_case(ext));
+    ok_len && no_bad && abs && has_ext
+}
+
+/// `HKCU\...\Run` value: `"<autostart helper .exe>" "<.scr>"`. Never the `.scr` itself:
+/// Explorer starts Run entries via ShellExecute and the `scrfile` association (`"%1" /S`)
+/// would drop `/watch` and start the screensaver instead of the watcher at every sign-in.
+/// Both paths must be absolute and quote-free, so nothing can be injected.
+pub fn run_key_command(helper_exe: &str, scr: &str) -> Option<String> {
+    (safe_abs_path(helper_exe, ".exe") && safe_abs_path(scr, ".scr"))
+        .then(|| format!("\"{helper_exe}\" \"{scr}\""))
 }
 
 /// Seconds after start at which the display should be turned off (`None` = never).
 pub fn display_off_after_secs(minutes: u32) -> Option<f64> {
     (minutes > 0).then(|| minutes.min(240) as f64 * 60.0)
+}
+
+/// Z-order guard of the protected saver: true when a window above the saver was not there when
+/// protection started (the baseline holds system overlays that were already above it).
+pub fn has_new_window(above: &[isize], baseline: &[isize]) -> bool {
+    above.iter().any(|h| !baseline.contains(h))
 }
 
 #[cfg(test)]
@@ -150,11 +173,14 @@ mod tests {
 
     #[test]
     fn run_key_quoting() {
+        let helper = r"C:\Users\a b\AppData\Local\BadAppleScreenSaver-rs\BadAppleScreenSaver-rs-autostart.exe";
         assert_eq!(
-            run_key_command(r"C:\Windows\System32\BadAppleScreenSaver-rs.scr").as_deref(),
-            Some(r#""C:\Windows\System32\BadAppleScreenSaver-rs.scr" /watch"#)
+            run_key_command(helper, r"C:\Windows\System32\BadAppleScreenSaver-rs.scr").as_deref(),
+            Some(
+                r#""C:\Users\a b\AppData\Local\BadAppleScreenSaver-rs\BadAppleScreenSaver-rs-autostart.exe" "C:\Windows\System32\BadAppleScreenSaver-rs.scr""#
+            )
         );
-        assert!(run_key_command(r"\\nas\share\a.scr").is_some());
+        assert!(run_key_command(helper, r"\\nas\share\a.SCR").is_some());
         for bad in [
             "",
             "a.scr",
@@ -162,9 +188,13 @@ mod tests {
             "C:\\a\u{0}.scr",
             r"C:\dir\",
             "relative\\x.scr",
+            r"C:\x.exe",
+            "C:\\x.sc\u{e9}",
         ] {
-            assert!(run_key_command(bad).is_none(), "{bad:?}");
+            assert!(run_key_command(helper, bad).is_none(), "{bad:?}");
         }
+        // The helper must be an .exe (a .scr would hit the association problem again).
+        assert!(run_key_command(r"C:\a\x.scr", r"C:\b\y.scr").is_none());
     }
 
     #[test]
@@ -337,5 +367,27 @@ mod schedule_tests {
                 t - threshold
             );
         }
+    }
+
+    #[test]
+    fn zorder_guard_only_reacts_to_new_windows() {
+        assert!(!has_new_window(&[], &[]));
+        assert!(!has_new_window(&[10, 20], &[20, 10, 30]));
+        assert!(has_new_window(&[10, 40], &[10, 20]));
+        assert!(has_new_window(&[5], &[]));
+    }
+
+    #[test]
+    fn idle_never_exceeds_watcher_uptime() {
+        // Signed in without input since boot: 10 min "idle", watcher started 5 s ago.
+        let now = 700_000u32;
+        assert_eq!(effective_idle_ms(now, 100_000, now - 5_000), 5_000);
+        // Normal case: recent input wins.
+        assert_eq!(effective_idle_ms(now, now - 2_000, now - 60_000), 2_000);
+        // Tick wrap-around (49.7 days).
+        assert_eq!(effective_idle_ms(1_000, u32::MAX - 999, u32::MAX - 4_999), 2_000);
+        let arm = Arm::default();
+        let sup = Suppress::default();
+        assert!(!should_trigger(effective_idle_ms(now, 0, now - 5_000), 1, &arm, false, &sup));
     }
 }

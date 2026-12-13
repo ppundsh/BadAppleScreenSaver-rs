@@ -85,7 +85,11 @@ try {
     Copy-Item -Force $Exe $scr
     if ($restartWatcher) {
         Write-Host "==> Restarting the idle watcher (/watch)" -ForegroundColor Cyan
-        Start-Process -FilePath $scr -ArgumentList '/watch'
+        # Not Start-Process: ShellExecute applies the .scr association ("%1" /S) and drops
+        # /watch, starting the screensaver instead. CreateProcess keeps the argument.
+        $psi = New-Object System.Diagnostics.ProcessStartInfo $scr, '/watch'
+        $psi.UseShellExecute = $false
+        [Diagnostics.Process]::Start($psi) | Out-Null
     }
     Copy-Item -Force (Join-Path $Root 'scripts\uninstall.bat') (Join-Path $Dist 'uninstall.bat')
 
